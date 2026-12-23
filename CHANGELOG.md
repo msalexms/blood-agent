@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.0
+
+- `parse_runtime` and `call`: a client for the server, for tools and MCP servers.
+
 ## 0.2.0
 
 - Routes: open a local shell, close a terminal, `exec` and `wait`.

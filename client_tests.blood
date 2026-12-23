@@ -1,0 +1,35 @@
+namespace agent
+
+test "runtime.json is read back and answers are parsed" {
+    let config = Config { token: .Some("abc"), version: "1", port: 4242, limits: Limits {} }
+    let .Some(runtime) = parse_runtime(runtime_json(config, 7, "now")) else {
+        assert false
+        return
+    }
+    assert runtime.port == 4242
+    assert runtime.token == "abc"
+    for text in ["", "{}", "[]", "{\"port\":0,\"token\":\"x\"}", "{\"port\":70000}", "{\"port\":\"1\"}"] {
+        assert parse_runtime(text).is_none()
+    }
+    let .Some(sent) = parse_response(std.text.from_utf8_lossy(encode_response(error_response(404, "nope")).view_of())) else {
+        assert false
+        return
+    }
+    assert sent.status == 404
+    assert sent.body.contains("nope")
+    assert parse_response("HTTP/1.1 2x0 OK\r\n\r\n").is_none()
+    assert parse_response("HTTP/1.1 200 OK\r\n").is_none()
+}
+
+test "a call without a server, or that smuggles a header, fails" {
+    provide { std.sys.Host } {
+        // A port that was free a moment ago.
+        let server = Server.open(0)?
+        let port = server.port()
+        Server.close(move server)
+        let refused = try { let _ = call(Runtime { port, token: "" }, "GET", "/health", "", 500)?; false } catch { std.sys.IoError { .. } => true }
+        assert refused
+        let odd = try { let _ = call(Runtime { port, token: "a\r\nX: y" }, "GET", "/health", "", 500)?; false } catch { std.sys.IoError { kind, .. } => kind is .Invalid }
+        assert odd
+    }
+}

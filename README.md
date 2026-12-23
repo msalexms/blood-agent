@@ -6,7 +6,7 @@ commands and wait for output, over HTTP on `127.0.0.1` with a bearer token and p
 It speaks the wire format of ams-term's agent API, so the same clients work for those routes.
 
 ```
-Dep { name: "agent", source: .Git { url: "https://github.com/OWNER/blood-agent", tag: "v0.2.0" }, caps: [.Clock, .Net] }
+Dep { name: "agent", source: .Git { url: "https://github.com/OWNER/blood-agent", tag: "v0.3.0" }, caps: [.Clock, .Net] }
 ```
 
 ## Use
@@ -122,5 +122,7 @@ no WebSocket or MCP.
 `blood test` runs the unit tests. `e2e.ps1` drives `cmd`, Windows PowerShell, PowerShell 7,
 Git bash and WSL on real ConPTYs; **read the warning at its top first**: antivirus software may
 flag the test host and remove programs it started.
+
+`parse_runtime` and `call` are the client side: read `runtime.json` and send one request.
 
 MIT license.

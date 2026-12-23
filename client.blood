@@ -1,0 +1,92 @@
+/// The other side: finding a running server and calling it. One request at a time, waiting for
+/// the answer, for command-line tools and MCP servers.
+namespace agent
+
+/// Where a server listens and its token, from its `runtime.json`.
+pub struct Runtime {
+    pub port: u16,
+    pub token: str,
+}
+
+/// Reads the text of `runtime.json`, or `.None` when it is not one.
+pub fn parse_runtime(text: str) -> Option<Runtime> {
+    let parsed: Option<std.json.Value> = try { .Some(std.json.Value.parse(text)?) } catch { std.json.Bad { .. } => .None }
+    let .Some(value) = move parsed else { return .None }
+    let .Some(port) = size_field(value, "port") else { return .None }
+    let .Some(bound) = port else { return .None }
+    let .Some(token) = text_field(value, "token") else { return .None }
+    if bound == 0 {
+        return .None
+    }
+    .Some(Runtime { port: bound, token: token ?? "" })
+}
+
+/// Sends `method path` (with `body`, JSON or empty) to the server of `runtime` on 127.0.0.1 and
+/// returns its answer. Fails when there is no server, the answer takes longer than `timeout_ms`
+/// or it is not HTTP.
+pub fn call(runtime: Runtime, method: str, path: str, body: str, timeout_ms: u64) -> Response needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let request = std.bytes.Bytes.new()
+    request.push_str("$method $path HTTP/1.1\r\nHost: 127.0.0.1:${runtime.port}\r\nConnection: close\r\n")
+    // A line break would let a token or path add headers of its own.
+    if method.contains("\n") || path.contains("\n") || path.contains(" ") || runtime.token.contains("\n") {
+        fail std.sys.IoError { kind: .Invalid, path: "" }
+    }
+    if !runtime.token.is_empty() {
+        request.push_str("Authorization: Bearer ${runtime.token}\r\n")
+    }
+    if !body.is_empty() {
+        request.push_str("Content-Type: application/json\r\nContent-Length: ${body.len()}\r\n")
+    }
+    request.push_str("\r\n")
+    request.push_str(body)
+
+    let fd: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(runtime.port), .None)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, request.view_of())?
+    std.sys.Net.set_nonblocking(fd, true)?
+    let deadline = std.sys.Clock.now() + std.num.min(timeout_ms, 3600000) * 1000000
+    let data = std.bytes.Bytes.new()
+    loop {
+        let open: Option<bool> = try { .Some(std.sys.Net.recv(fd, mut data)? > 0) } catch {
+            std.sys.IoError { kind, path: at } => {
+                if !(kind is .WouldBlock) {
+                    fail std.sys.IoError { kind, path: at }
+                }
+                .None
+            }
+        }
+        if open is .Some(more) {
+            if !more { break }
+            continue
+        }
+        if std.sys.Clock.now() >= deadline {
+            fail std.sys.IoError { kind: .TimedOut, path: "" }
+        }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    let .Some(response) = parse_response(std.text.from_utf8_lossy(data.view_of())) else {
+        fail std.sys.IoError { kind: .Invalid, path: "" }
+    }
+    response.clone()
+}
+
+/// A whole answer: `HTTP/1.1 200 OK`, headers, a blank line and the body.
+priv fn parse_response(text: str) -> Option<Response> {
+    if !text.starts_with("HTTP/1.") || text.len() < 12 {
+        return .None
+    }
+    let status: u16 = 0
+    for i in 9u64..12 {
+        let c = text.byte(i)
+        if c < '0' || c > '9' {
+            return .None
+        }
+        status = status * 10 + (c - '0').to_u16()
+    }
+    for i in 0..text.len() {
+        if i + 4 <= text.len() && text.byte(i) == '\r' && text[i..i + 4] == "\r\n\r\n" {
+            return .Some(Response { status, body: text[i + 4..text.len()].clone() })
+        }
+    }
+    .None
+}
