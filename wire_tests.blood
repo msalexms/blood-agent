@@ -49,6 +49,22 @@ test "named keys" {
     let typed: Vec<str> = ["Alt+x", "M-X", "Hi", "ctrl+", "ctrl+1"]
     assert encode_keys(named.view_of()) == "\r\x1b[A\x03\x04\x1b\x1b[24~\x1b[Z"
     assert encode_keys(typed.view_of()) == "\x1bx\x1bXHi"
+    let controls: Vec<str> = ["Ctrl+Space", "Ctrl+@", "Ctrl+^", "Ctrl+_", "Ctrl+?"]
+    assert encode_keys(controls.view_of()) == "\0\0\x1e\x1f\x7f"
+    let moves: Vec<str> = ["Ctrl+Up", "c-left", "Ctrl+Delete", "Ctrl+F5"]
+    assert encode_keys(moves.view_of()) == "\x1b[1;5A\x1b[1;5D\x1b[3;5~\x1b[15;5~"
+}
+
+test "broken and unusual sequences follow ECMA-48" {
+    // CAN, SUB and ESC cut a sequence short.
+    assert plain("a\x1b[31\x18b") == "ab"
+    assert plain("a\x1b]0;title\x1ab") == "ab"
+    assert plain("a\x1b]0;never closed\x1b[1mb") == "ab"
+    // Several intermediate bytes, and controls inside a sequence.
+    assert plain("a\x1b$$(Cb\x1b(Bc") == "abc"
+    assert plain("a\x1b[3\n1mb") == "a\nb"
+    assert plain("a\u{9B}31mb\u{9D}0;t\u{9C}c") == "abc"
+    assert plain("é\x1b[é€ñ") == "éé€ñ"
 }
 
 priv fn plain(raw: str) -> str {

@@ -148,8 +148,9 @@ test "browser and rebinding requests are refused" {
     for host in ["127.0.0.1", "127.0.0.1:7878", "LocalHost:1", "[::1]", "[::1]:7878", "::1"] {
         assert outcome(step(request("GET", "/api/v1/sessions", "${auth}Host: $host\r\n", ""), .FullAccess)) == "list"
     }
-    assert status(step(request("GET", "/health", "", ""), .FullAccess)) == 403
-    assert status(step(request("GET", "/health", "Host: localhost\r\nHost: localhost\r\n", ""), .FullAccess)) == 403
+    assert status(step(request("GET", "/health", "", ""), .FullAccess)) == 400
+    assert status(step(request("GET", "/health", "Host: localhost\r\nHost: localhost\r\n", ""), .FullAccess)) == 400
+    assert status(step("GET /health HTTP/1.0\r\n\r\n", .FullAccess)) == 403
     let origin = "${GOOD}Origin: http://127.0.0.1:7878\r\n"
     assert message(step(request("GET", "/health", origin, ""), .FullAccess)).contains("forbidden_origin")
     assert status(step(request("GET", "/api/v1/sessions", "${GOOD}ORIGIN: null\r\n", ""), .FullAccess)) == 403
@@ -201,7 +202,7 @@ test "size limits" {
 }
 
 test "malformed requests" {
-    for line in ["GET /health", "GET  /health HTTP/1.1", "GET health HTTP/1.1", "GET http://127.0.0.1/health HTTP/1.1", "G(T /health HTTP/1.1", " /health HTTP/1.1"] {
+    for line in ["GET /health", "GET  /health HTTP/1.1", "GET health HTTP/1.1", "GET ftp://127.0.0.1/health HTTP/1.1", "GET http:///health HTTP/1.1", "GET /health#x HTTP/1.1", "GET * HTTP/1.1", "GET /health http/1.1", "GET /health HTTP/1.10", "G(T /health HTTP/1.1", " /health HTTP/1.1"] {
         assert status(step("$line\r\n$GOOD\r\n", .FullAccess)) == 400
     }
     assert status(step("GET /health HTTP/2.0\r\n$GOOD\r\n", .FullAccess)) == 505
@@ -209,7 +210,10 @@ test "malformed requests" {
         assert status(step(request("GET", "/health", "$GOOD$header\r\n", ""), .FullAccess)) == 400
     }
     assert status(step(request("GET", "/health", "${GOOD}Content-Length: 0\r\nContent-Length: 0\r\n", ""), .FullAccess)) == 400
-    assert status(step(request("POST", "/health", "${GOOD}Transfer-Encoding: chunked\r\n", ""), .FullAccess)) == 501
+    assert status(step(request("POST", "/health", "${GOOD}Transfer-Encoding: chunked\r\n", ""), .FullAccess)) == 411
+    assert status(step(request("POST", "/health", "${GOOD}Transfer-Encoding: gzip, chunked\r\n", ""), .FullAccess)) == 501
+    // Two ways to frame the body at once.
+    assert status(step(request("POST", "/health", "${GOOD}Transfer-Encoding: chunked\r\nContent-Length: 3\r\n", "abc"), .FullAccess)) == 400
 }
 
 test "replies are framed and closed" {
@@ -281,4 +285,58 @@ test "only saved SSH sessions can be opened, with full access" {
     assert status(post(target, "{\"saved_id\":\"a1\"}", .ReadOnly)) == 403
     assert status(post(target, "{}", .FullAccess)) == 422
     assert status(post(target, "{\"saved_id\":\"a1\",\"host\":\"evil\"}", .FullAccess)) == 400
+}
+
+test "what RFC 9112 and 9110 ask of a server" {
+    // Any legal character in a header name, a later minor version, and a stray empty line.
+    assert outcome(step(request("GET", "/health", "${GOOD}X!#$$%&'*+-.^_`|~9: x\r\n", ""), .FullAccess)) == "health"
+    assert outcome(step("GET /health HTTP/1.7\r\n$GOOD\r\n", .FullAccess)) == "health"
+    assert outcome(step("\r\nGET /health HTTP/1.1\r\n$GOOD\r\n", .FullAccess)) == "health"
+    let body = "{\"text\":\"a\"}"
+    let typed = "${GOOD}Content-Type: application/json\r\nContent-Length: ${body.len()}\r\n"
+    let late = "\r\n${request("POST", "/api/v1/sessions/a/input", typed, body)}"
+    assert outcome(step(late, .FullAccess)) == "input a a"
+
+    // The absolute form is accepted, and its host is the one checked.
+    assert outcome(step("GET http://127.0.0.1:7878/health HTTP/1.1\r\n$GOOD\r\n", .FullAccess)) == "health"
+    assert outcome(step("GET HTTP://localhost/api/v1/sessions?x=1 HTTP/1.1\r\nHost: evil.com\r\nAuthorization: Bearer s3cret-token\r\n\r\n", .FullAccess)) == "list"
+    assert status(step("GET http://evil.com/health HTTP/1.1\r\n$GOOD\r\n", .FullAccess)) == 403
+    assert status(step("GET http://a@localhost/health HTTP/1.1\r\n$GOOD\r\n", .FullAccess)) == 400
+    assert status(step(request("GET", "/health", "Host: local host\r\n", ""), .FullAccess)) == 400
+
+    // Headers that go with a status.
+    let refused = step(request("PUT", "/health", GOOD, ""), .FullAccess)
+    if refused is .Reply { response } {
+        assert std.text.from_utf8_lossy(encode_response(response).view_of()).contains("\r\nAllow: GET\r\n")
+    } else {
+        assert false
+    }
+    let stranger = encode_response(error_response(401, "x"))
+    assert std.text.from_utf8_lossy(stranger.view_of()).contains("\r\nWWW-Authenticate: Bearer\r\n")
+    let dated = error_response(404, "x")
+    dated.date = http_date(std.time.parse_rfc3339("1994-11-06T08:49:37Z")?)
+    assert std.text.from_utf8_lossy(encode_response(dated).view_of()).contains("\r\nDate: Sun, 06 Nov 1994 08:49:37 GMT\r\n")
+
+    // No body after `HEAD`, whatever the answer.
+    for target in ["/health", "/nope", "/api/v1/sessions"] {
+        if step(request("HEAD", target, GOOD, ""), .FullAccess) is .Reply { response } {
+            assert std.text.from_utf8_lossy(encode_response(response).view_of()).ends_with("\r\n\r\n")
+        } else {
+            assert false
+        }
+    }
+}
+
+test "a client that waits for 100 Continue is told once its headers pass" {
+    let headers = "${GOOD}Content-Type: application/json\r\nContent-Length: 12\r\nExpect: 100-Continue\r\n"
+    let raw = std.bytes.of_str(request("POST", "/api/v1/sessions/a/input", headers, ""))
+    assert handle(raw, config(), .FullAccess) is .Incomplete
+    assert wants_continue(raw, config())
+    let begun = std.bytes.of_str(request("POST", "/api/v1/sessions/a/input", headers, "{"))
+    assert !wants_continue(begun, config())
+    assert !wants_continue(std.bytes.of_str(request("GET", "/health", GOOD, "")), config())
+    assert !wants_continue(std.bytes.of_str("POST /x HTTP/1.1\r\n"), config())
+    assert status(step(request("POST", "/x", "${GOOD}Expect: tea\r\n", ""), .FullAccess)) == 417
+    // HTTP/1.0 doesn't have it.
+    assert !wants_continue(std.bytes.of_str("POST /x HTTP/1.0\r\n$headers\r\n"), config())
 }

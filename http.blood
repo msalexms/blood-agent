@@ -1,4 +1,4 @@
-/// Just enough HTTP/1.1 for a loopback API: one request per connection, bodies framed by
+/// Just enough HTTP/1.1 (RFC 9112, RFC 9110) for a loopback API: one request per connection, bodies framed by
 /// `Content-Length`, hard size limits, no I/O.
 namespace agent
 
@@ -30,6 +30,8 @@ pub struct Head {
     pub size: u64,
     /// The declared `Content-Length`, or 0.
     pub body_len: u64,
+    /// The client asked to be told before it sends the body (`Expect: 100-continue`).
+    pub expects_continue: bool = false,
 }
 
 pub enum HeadParse {
@@ -44,6 +46,17 @@ pub struct Response {
     pub status: u16,
     /// JSON text.
     pub body: str,
+    /// The methods the target does take, for a 405.
+    pub allow: str = "",
+    /// When it was made, from [[http_date]]; no `Date` header when empty.
+    pub date: str = "",
+    /// Leave the body out, as the answer to `HEAD` must.
+    pub head_only: bool = false,
+}
+
+/// `t` the way HTTP writes it: `Sun, 06 Nov 1994 08:49:37 GMT`.
+pub fn http_date(t: std.time.Timestamp) -> str {
+    std.time.format_civil(std.time.utc(t), "%a, %d %b %Y %T GMT")
 }
 
 /// An error response, `{"error": message}`.
@@ -74,10 +87,14 @@ priv fn reason(status: u16) -> str {
         "Method Not Allowed"
     } else if status == 408 {
         "Request Timeout"
+    } else if status == 411 {
+        "Length Required"
     } else if status == 413 {
         "Content Too Large"
     } else if status == 415 {
         "Unsupported Media Type"
+    } else if status == 417 {
+        "Expectation Failed"
     } else if status == 422 {
         "Unprocessable Content"
     } else if status == 431 {
@@ -96,8 +113,19 @@ pub fn encode_response(response: Response) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.new()
     out.push_str("HTTP/1.1 ${response.status} ${reason(response.status)}\r\n")
     out.push_str("Content-Type: application/json\r\nContent-Length: ${response.body.len()}\r\n")
+    if !response.date.is_empty() {
+        out.push_str("Date: ${response.date}\r\n")
+    }
+    if !response.allow.is_empty() {
+        out.push_str("Allow: ${response.allow}\r\n")
+    }
+    if response.status == 401 {
+        out.push_str("WWW-Authenticate: Bearer\r\n")
+    }
     out.push_str("Cache-Control: no-store\r\nConnection: close\r\n\r\n")
-    out.push_str(response.body)
+    if !response.head_only {
+        out.push_str(response.body)
+    }
     out
 }
 
@@ -129,7 +157,8 @@ priv fn head_end(data: [u8], limit: u64) -> u64 {
 }
 
 priv fn is_token_byte(b: u8) -> bool {
-    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '.'
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') ||
+        "!#$$%&'*+-.^_`|~".contains(std.text.from_utf8_lossy([b]))
 }
 
 priv fn is_token(text: str) -> bool {
@@ -167,8 +196,63 @@ priv fn digits(text: str) -> bool {
     true
 }
 
+/// Whether `text` may be a `Host`: a name or address and a port, or nothing.
+priv fn is_host(text: str) -> bool {
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b <= ' ' || b >= 127 || "/?#@,\"\\<>^`{|}".contains(std.text.from_utf8_lossy([b])) {
+            return false
+        }
+    }
+    true
+}
+
+/// The path and query of a request target, and the host when it carries one. `.None` when it
+/// isn't a target: it has a space or a fragment, or no form this server takes.
+priv fn split_target(target: str, method: str) -> Option<(str, Option<str>)> {
+    for i in 0..target.len() {
+        if target.byte(i) <= ' ' || target.byte(i) >= 127 || target.byte(i) == '#' {
+            return .None
+        }
+    }
+    if target.starts_with("/") || (target == "*" && method == "OPTIONS") {
+        return .Some((target.clone(), .None))
+    }
+    // The absolute form, which servers must accept although clients keep it for proxies.
+    if target.len() < 8 || lowercase(target[0..7].clone()) != "http://" {
+        return .None
+    }
+    let rest: str = target[7..target.len()].clone()
+    let end: u64 = 0
+    while end < rest.len() && rest.byte(end) != '/' && rest.byte(end) != '?' {
+        end += 1
+    }
+    let host: str = rest[0..end].clone()
+    if host.is_empty() || !is_host(host) {
+        return .None
+    }
+    let path: str = rest[end..rest.len()].clone()
+    .Some((if path.starts_with("/") { path } else { "/$path" }, .Some(host)))
+}
+
 /// Parses the request line and headers at the start of `data`, which may hold only part of them.
 pub fn parse_head(data: [u8], limits: Limits) -> HeadParse {
+    // An empty line before the request is forgiven.
+    if data.len() >= 2 && data[0] == '\r' && data[1] == '\n' {
+        return match parse_head_at(data[2..data.len()], limits) {
+            .Complete { head } => {
+                let moved = head.clone()
+                moved.size += 2
+                .Complete { head: move moved }
+            },
+            .Refused { response } => .Refused { response: response.clone() },
+            .Incomplete => .Incomplete,
+        }
+    }
+    parse_head_at(data, limits)
+}
+
+priv fn parse_head_at(data: [u8], limits: Limits) -> HeadParse {
     let end = head_end(data, limits.max_head_bytes)
     if end == data.len() {
         if data.len() > limits.max_head_bytes {
@@ -185,12 +269,22 @@ pub fn parse_head(data: [u8], limits: Limits) -> HeadParse {
     }
     let lines = text.split("\r\n")
     let parts = lines[0].split(" ")
-    if parts.len() != 3 || !is_token(parts[0]) || !is_clean(parts[1]) || !parts[1].starts_with("/") {
+    if parts.len() != 3 || !is_token(parts[0]) {
         return refused(400, "Malformed request line")
     }
-    if parts[2] != "HTTP/1.1" && parts[2] != "HTTP/1.0" {
+    let .Some(split) = split_target(parts[1], parts[0]) else { return refused(400, "Malformed request line") }
+    let protocol: str = parts[2].clone()
+    if protocol.len() != 8 || !protocol.starts_with("HTTP/") || protocol.byte(6) != '.' ||
+        !digits(protocol[5..6].clone()) || !digits(protocol[7..8].clone()) {
+        return refused(400, "Malformed request line")
+    }
+    if protocol.byte(5) != '1' {
         return refused(505, "Unsupported HTTP version")
     }
+    let old: bool = protocol == "HTTP/1.0"
+    let hosts: u64 = 0
+    let coding: str = ""
+    let expects_continue: bool = false
     let headers: Vec<Header> = []
     let length: Option<str> = .None
     for i in 1..lines.len() {
@@ -203,7 +297,26 @@ pub fn parse_head(data: [u8], limits: Limits) -> HeadParse {
         let lower = lowercase(name)
         let value: str = line[colon + 1..line.len()].clone().trim().clone()
         if lower == "transfer-encoding" {
-            return refused(501, "Transfer-Encoding is not supported")
+            coding = if coding.is_empty() { lowercase(value) } else { "several" }
+            if coding.is_empty() {
+                return refused(400, "Empty Transfer-Encoding")
+            }
+        }
+        if lower == "host" {
+            hosts += 1
+            if !is_host(value) {
+                return refused(400, "Invalid Host header")
+            }
+            if split.1 is .Some(named) {
+                // The host in the target is the one that counts.
+                value = named.clone()
+            }
+        }
+        if lower == "expect" && !old {
+            if lowercase(value) != "100-continue" {
+                return refused(417, "Unknown expectation")
+            }
+            expects_continue = true
         }
         if lower == "content-length" {
             if length.is_some() {
@@ -212,6 +325,20 @@ pub fn parse_head(data: [u8], limits: Limits) -> HeadParse {
             length = .Some(value.clone())
         }
         headers.push(Header { name: move lower, value: move value })
+    }
+    if hosts > 1 || (hosts == 0 && !old) {
+        return refused(400, "A request needs one Host header")
+    }
+    if !coding.is_empty() {
+        // Both framings at once is how requests are smuggled.
+        if length.is_some() || old {
+            return refused(400, "Ambiguous request body")
+        }
+        return if coding == "chunked" {
+            refused(411, "Send a Content-Length instead of chunks")
+        } else {
+            refused(501, "Transfer-Encoding is not supported")
+        }
     }
     let body_len: u64 = 0
     if move length is .Some(declared) {
@@ -226,11 +353,11 @@ pub fn parse_head(data: [u8], limits: Limits) -> HeadParse {
             return refused(413, "Request body too large")
         }
     }
-    let target: str = parts[1].clone()
+    let target: str = split.0.clone()
     let mark: u64 = try { target.find("?")? } catch { NotFound => target.len() }
     let path: str = target[0..mark].clone()
     let query: str = if mark < target.len() { target[mark + 1..target.len()].clone() } else { "" }
-    .Complete { head: Head { method: parts[0].clone(), path, query, headers, size, body_len } }
+    .Complete { head: Head { method: parts[0].clone(), path, query, headers, size, body_len, expects_continue } }
 }
 
 priv fn lowercase(text: str) -> str {

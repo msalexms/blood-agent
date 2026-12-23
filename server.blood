@@ -29,6 +29,8 @@ priv struct Slot {
     priv output: std.bytes.Bytes,
     priv sent: u64,
     priv deadline: u64,
+    /// The client was told to go on with the body.
+    priv continued: bool,
 }
 
 pub linear struct Server {
@@ -42,7 +44,7 @@ pub linear struct Server {
 }
 
 priv fn empty_slot() -> Slot {
-    Slot { phase: .Free, id: 0, input: std.bytes.Bytes.new(), output: std.bytes.Bytes.new(), sent: 0, deadline: 0 }
+    Slot { phase: .Free, id: 0, input: std.bytes.Bytes.new(), output: std.bytes.Bytes.new(), sent: 0, deadline: 0, continued: false }
 }
 
 priv fn listen_on(port: u16) -> std.os.Fd from {} needs { std.sys.Net } fails { std.sys.IoError } {
@@ -107,8 +109,12 @@ priv fn Server.accept_waiting(mut server: Server, now: u64) needs { std.sys.Net 
     }
 }
 
-priv fn Server.start_reply(mut server: Server, i: u64, response: Response, now: u64) {
-    server.slots[i].output = encode_response(response)
+priv fn Server.start_reply(mut server: Server, i: u64, response: Response, now: u64) needs { std.sys.Clock } {
+    let dated = response.clone()
+    if dated.date.is_empty() {
+        dated.date = http_date(std.sys.Clock.wall())
+    }
+    server.slots[i].output = encode_response(dated)
     server.slots[i].input.clear()
     server.slots[i].sent = 0
     server.slots[i].phase = .Writing
@@ -139,6 +145,16 @@ priv fn Server.flush(mut server: Server, i: u64) -> bool needs { std.sys.Net } {
     } catch {
         std.sys.IoError { kind, .. } => kind is .WouldBlock
     }
+}
+
+/// Tells the client to send the body. `false` when that can't be done.
+priv fn Server.go_on(mut server: Server, i: u64) -> bool needs { std.sys.Net } {
+    server.slots[i].continued = true
+    let .Some(fd) = server.fds[i] else { return false }
+    let note = std.bytes.Bytes.new()
+    note.push_str(CONTINUE)
+    // A few bytes, the first on this connection: they fit in its buffer.
+    try { std.sys.Net.send_from(fd, note, 0)? == note.len() } catch { std.sys.IoError { .. } => false }
 }
 
 /// Accepts, reads and writes what is ready without blocking, and returns the requests the host
@@ -172,7 +188,12 @@ pub fn Server.poll(mut server: Server, config: Config, mode: Mode) -> Vec<Pendin
                 continue
             }
             match handle(server.slots[i].input.view_of(), config, mode) {
-                .Incomplete => {},
+                .Incomplete => {
+                    if !server.slots[i].continued && wants_continue(server.slots[i].input.view_of(), config) && !server.go_on(i) {
+                        server.drop_slot(i)
+                        continue
+                    }
+                },
                 .Reply { response } => server.start_reply(i, response, now),
                 .Act { action } => {
                     server.slots[i].phase = .Waiting

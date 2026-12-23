@@ -33,3 +33,13 @@ test "a call without a server, or that smuggles a header, fails" {
         assert odd
     }
 }
+
+test "answers are framed by their length and interim ones skipped" {
+    let .Some(got) = parse_response("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\ncontent-length: 3\r\n\r\nabcEXTRA") else { assert false; return }
+    assert got.status == 200 && got.body == "abc"
+    let .Some(plain) = parse_response("HTTP/1.0 200 OK\r\n\r\nto the end") else { assert false; return }
+    assert plain.body == "to the end"
+    for bad in ["HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nabc", "HTTP/1.1 200 OK\r\nContent-Length: x\r\n\r\nabc", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n", "HTTP/1.1 100 Continue\r\n\r\n"] {
+        assert parse_response(bad).is_none()
+    }
+}

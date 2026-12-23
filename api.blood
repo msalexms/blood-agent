@@ -201,8 +201,10 @@ priv fn act(move action: Action) -> Step {
     .Act { action: move action }
 }
 
-priv fn method_not_allowed() -> Step {
-    reply(error_response(405, "Method not allowed"))
+priv fn method_not_allowed(allow: str) -> Step {
+    let response = error_response(405, "Method not allowed")
+    response.allow = allow.clone()
+    reply(move response)
 }
 
 priv fn not_found() -> Step {
@@ -385,7 +387,7 @@ priv fn session_step(head: Head, body: [u8], mode: Mode, id: str, leaf: str) -> 
     let posts = leaf == "input" || leaf == "exec" || leaf == "wait"
     let wanted = if posts { "POST" } else { "GET" }
     if head.method != wanted {
-        return method_not_allowed()
+        return method_not_allowed(wanted)
     }
     // Waiting only reads, although it is a `POST`.
     if permit(mode, leaf == "input" || leaf == "exec") is .Some(denied) {
@@ -410,11 +412,11 @@ priv fn session_step(head: Head, body: [u8], mode: Mode, id: str, leaf: str) -> 
 
 priv fn route(head: Head, body: [u8], mode: Mode) -> Step {
     if head.path == "/health" {
-        return if head.method == "GET" { act(.Health) } else { method_not_allowed() }
+        return if head.method == "GET" { act(.Health) } else { method_not_allowed("GET") }
     }
     if head.path == "/api/v1/sessions" {
         if head.method != "GET" {
-            return method_not_allowed()
+            return method_not_allowed("GET")
         }
         if permit(mode, false) is .Some(denied) {
             return reply(denied.clone())
@@ -423,7 +425,7 @@ priv fn route(head: Head, body: [u8], mode: Mode) -> Step {
     }
     if head.path == "/api/v1/sessions/local" || head.path == "/api/v1/sessions/ssh" {
         if head.method != "POST" {
-            return method_not_allowed()
+            return method_not_allowed("POST")
         }
         if permit(mode, true) is .Some(denied) {
             return reply(denied.clone())
@@ -437,7 +439,7 @@ priv fn route(head: Head, body: [u8], mode: Mode) -> Step {
     let .Some(id) = percent_decode(parts[4], false) else { return not_found() }
     if parts.len() == 5 {
         if head.method != "DELETE" {
-            return method_not_allowed()
+            return method_not_allowed("DELETE")
         }
         if permit(mode, true) is .Some(denied) {
             return reply(denied.clone())
@@ -453,7 +455,38 @@ priv fn route(head: Head, body: [u8], mode: Mode) -> Step {
 
 /// Decides what to do with `data`, everything received on a connection so far. Refusals that
 /// need only the headers (wrong host, origin or token, oversize) come before the body arrives.
+///
+/// On `.Incomplete`, a client that asked to be told is waiting for [[CONTINUE]]: see
+/// [[wants_continue]].
 pub fn handle(data: [u8], config: Config, mode: Mode) -> Step {
+    let step = decide(data, config, mode)
+    if data.len() < 5 || std.text.from_utf8_lossy(data[0..5]) != "HEAD " {
+        return step
+    }
+    match step {
+        .Reply { response } => {
+            let bare = response.clone()
+            bare.head_only = true
+            reply(move bare)
+        },
+        .Act { .. } => method_not_allowed("GET"),
+        .Incomplete => .Incomplete,
+    }
+}
+
+/// Send this once, as it is, when [[wants_continue]].
+pub const CONTINUE: str = "HTTP/1.1 100 Continue\r\n\r\n"
+
+/// Whether the client holds back the body of an `.Incomplete` request until it gets a
+/// [[CONTINUE]].
+pub fn wants_continue(data: [u8], config: Config) -> bool {
+    match parse_head(data, config.limits) {
+        .Complete { head } => head.expects_continue && head.body_len > 0 && data.len() == head.size,
+        _ => false,
+    }
+}
+
+priv fn decide(data: [u8], config: Config, mode: Mode) -> Step {
     match parse_head(data, config.limits) {
         .Incomplete => .Incomplete,
         .Refused { response } => reply(response.clone()),

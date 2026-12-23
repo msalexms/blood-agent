@@ -28,7 +28,7 @@ pub fn call(runtime: Runtime, method: str, path: str, body: str, timeout_ms: u64
     let request = std.bytes.Bytes.new()
     request.push_str("$method $path HTTP/1.1\r\nHost: 127.0.0.1:${runtime.port}\r\nConnection: close\r\n")
     // A line break would let a token or path add headers of its own.
-    if method.contains("\n") || path.contains("\n") || path.contains(" ") || runtime.token.contains("\n") {
+    if !is_token(method) || split_target(path, method).is_none() || !is_clean(runtime.token) {
         fail std.sys.IoError { kind: .Invalid, path: "" }
     }
     if !runtime.token.is_empty() {
@@ -70,23 +70,43 @@ pub fn call(runtime: Runtime, method: str, path: str, body: str, timeout_ms: u64
     response.clone()
 }
 
-/// A whole answer: `HTTP/1.1 200 OK`, headers, a blank line and the body.
+/// The first final answer in `text`: `HTTP/1.1 200 OK`, headers, a blank line and the body.
+/// `.None` when it isn't one, or it was cut short of its `Content-Length`.
 priv fn parse_response(text: str) -> Option<Response> {
-    if !text.starts_with("HTTP/1.") || text.len() < 12 {
-        return .None
-    }
-    let status: u16 = 0
-    for i in 9u64..12 {
-        let c = text.byte(i)
-        if c < '0' || c > '9' {
+    let rest: str = text.clone()
+    loop {
+        if !rest.starts_with("HTTP/1.") || rest.len() < 12 || rest.byte(8) != ' ' || !digits(rest[9..12].clone()) {
             return .None
         }
-        status = status * 10 + (c - '0').to_u16()
-    }
-    for i in 0..text.len() {
-        if i + 4 <= text.len() && text.byte(i) == '\r' && text[i..i + 4] == "\r\n\r\n" {
-            return .Some(Response { status, body: text[i + 4..text.len()].clone() })
+        let status: u16 = 0
+        for i in 9u64..12 {
+            status = status * 10 + (rest.byte(i) - '0').to_u16()
         }
+        let end: u64 = try { rest.find("\r\n\r\n")? } catch { NotFound => return .None }
+        let head: str = rest[0..end].clone()
+        let body: str = rest[end + 4..rest.len()].clone()
+        if status >= 100 && status < 200 {
+            // `100 Continue` and the like come before the real answer.
+            rest = move body
+            continue
+        }
+        for line in head.split("\r\n") {
+            let colon: u64 = try { line.find(":")? } catch { NotFound => continue }
+            let name: str = lowercase(line[0..colon].clone())
+            if name == "transfer-encoding" {
+                return .None
+            }
+            if name != "content-length" {
+                continue
+            }
+            let declared: str = line[colon + 1..line.len()].clone().trim().clone()
+            let length: u64 = try { std.text.parse_u64(declared)? } catch { _ => return .None }
+            let bytes = std.bytes.of_str(body)
+            if bytes.len() < length {
+                return .None
+            }
+            body = std.text.from_utf8_lossy(bytes[0..length])
+        }
+        return .Some(Response { status, body: move body })
     }
-    .None
 }

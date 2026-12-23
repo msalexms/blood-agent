@@ -131,6 +131,24 @@ priv fn drive(mut server: Server) -> Vec<str> needs { std.sys.Net, std.sys.Clock
         server.reply(request.conn, error_response(500, "nobody"))
     }
 
+    // A client that waits to be told before it sends the body.
+    let polite = connect(port)?
+    defer std.sys.Net.close_quiet(move polite)
+    std.sys.Net.send(polite, std.bytes.of_str("POST /api/v1/sessions/a/input HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer tok\r\nContent-Type: application/json\r\nContent-Length: 12\r\nExpect: 100-continue\r\n\r\n").view_of())?
+    let told = std.bytes.Bytes.new()
+    std.sys.Net.set_nonblocking(polite, true)?
+    for _ in 0..500 {
+        let _ = server.poll(settings, .FullAccess)
+        try { let _ = std.sys.Net.recv(polite, mut told)? } catch { std.sys.IoError { .. } => {} }
+        std.sys.Clock.sleep(std.time.millis(1))
+        if told.len() >= 25 {
+            break
+        }
+    }
+    seen.push(std.text.from_utf8_lossy(told.view_of()))
+    std.sys.Net.send(polite, std.bytes.of_str("{\"text\":\"a\"}").view_of())?
+    seen.push("body ${next_request(mut server, settings, .FullAccess).len()}")
+
     // The preferred port is taken: a free one is picked.
     let second = Server.open(port)?
     seen.push("moved ${second.port() != port && second.port() != 0}")
@@ -163,7 +181,10 @@ test "a real loopback round trip" {
     assert seen[4].starts_with("HTTP/1.1 401 Unauthorized\r\n")
     assert seen[5] == "stalled 0 bytes"
     assert seen[seen.len() - 1] == "moved true"
-    assert seen[seen.len() - 2] == "abandoned true"
-    assert seen[seen.len() - 3].starts_with("HTTP/1.1 500 Internal Server Error\r\n")
-    assert seen[seen.len() - 4] == "still waiting true"
+    assert seen[seen.len() - 2] == "body 1"
+    assert seen[seen.len() - 3] == CONTINUE
+    assert seen[2].contains(" GMT\r\n")
+    assert seen[seen.len() - 4] == "abandoned true"
+    assert seen[seen.len() - 5].starts_with("HTTP/1.1 500 Internal Server Error\r\n")
+    assert seen[seen.len() - 6] == "still waiting true"
 }

@@ -6,7 +6,7 @@ commands and wait for output, over HTTP on `127.0.0.1` with a bearer token and p
 It speaks the wire format of ams-term's agent API, so the same clients work for those routes.
 
 ```
-Dep { name: "agent", source: .Git { url: "https://github.com/OWNER/blood-agent", tag: "v0.4.0" }, caps: [.Clock, .Net] }
+Dep { name: "agent", source: .Git { url: "https://github.com/OWNER/blood-agent", tag: "v0.5.0" }, caps: [.Clock, .Net] }
 ```
 
 ## Use
@@ -98,16 +98,26 @@ turns the reply into bytes.
 ## Security
 
 - The server binds `127.0.0.1` only.
-- A `Host` header that is missing or not loopback, or any `Origin` header, gets 403, so web
+- A `Host` header that is not loopback, or any `Origin` header, gets 403 (400 with no `Host`), so web
   pages and DNS rebinding cannot reach the API.
 - Tokens are compared in constant time. The app makes the token (from `std.sys.Random`) and
   stores it; `agent.runtime_json` builds the `runtime.json` clients read it from.
 - Heads are limited to 16 KiB, bodies to 4 MiB, connections to 16; slow clients are dropped.
 - `GET /health` tells any local process the version, terminal count and mode.
 
+## Standards
+
+| Document | What is covered |
+| --- | --- |
+| [RFC 9112](https://www.rfc-editor.org/rfc/rfc9112), [RFC 9110](https://www.rfc-editor.org/rfc/rfc9110) | an HTTP/1.1 server with one request per connection and bodies framed by `Content-Length` |
+| [RFC 6750](https://www.rfc-editor.org/rfc/rfc6750) | the token in the `Authorization` header |
+| ECMA-48 and [xterm's sequences](https://invisible-island.net/xterm/ctlseqs/ctlseqs.html) | what `strip_ansi` removes and the bytes of named keys |
+
+Arrows are sent in their normal form, not the one of application mode.
+
 ## Limits
 
-One request per connection (`Connection: close`), no chunked bodies, no `Expect: 100-continue`.
+One request per connection (`Connection: close`), no chunked bodies (411).
 At most 16 connections at once, pending execs and waits included.
 `poll` never blocks and there is nothing to wait on, so call it on each turn of your loop.
 A request you never `reply` to holds its connection until the client leaves.

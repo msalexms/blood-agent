@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.5.0
+
+Read against RFC 9112, RFC 9110 and ECMA-48:
+
+- A missing or repeated `Host` gets 400 (it was 403); one that isn't loopback still gets 403.
+- `Expect: 100-continue` is answered, so clients that wait for it don't stall. Hosts that call
+  `handle` themselves: see `wants_continue` and `CONTINUE`.
+- Chunked bodies get 411 (it was 501), and `Transfer-Encoding` with `Content-Length` 400.
+- `Allow` with 405, `WWW-Authenticate` with 401, `Date` with every answer, and no body after `HEAD`.
+- Accepts every legal header name, targets in absolute form, later 1.x versions and an empty line
+  before the request. Refuses targets with a space, a fragment or bytes outside ASCII.
+- `call` skips interim answers and fails when an answer was cut short.
+- `strip_ansi` recovers from sequences cut short by CAN, SUB or ESC; before, a title never closed
+  hid the rest of the output.
+- Keys: `Ctrl` with arrows, function keys, space, `@`, `^`, `_` and `?`. `Ctrl+Up` was sent as `Ctrl+U`.
+
 ## 0.4.0
 
 - `POST /api/v1/sessions/ssh` opens a session the user saved. Breaking: hosts must handle
