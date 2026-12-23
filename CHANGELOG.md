@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.4.0
+
+- `POST /api/v1/sessions/ssh` opens a session the user saved. Breaking: hosts must handle
+  `Action.OpenSaved`.
+
 ## 0.3.0
 
 - `parse_runtime` and `call`: a client for the server, for tools and MCP servers.

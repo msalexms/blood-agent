@@ -56,6 +56,7 @@ priv fn outcome(answer: Step) -> str {
             .ReadScreen { id, tail } => "screen $id $tail",
             .ReadOutput { id, since, max_bytes, strip } => "output $id $since $max_bytes $strip",
             .SendInput { id, input } => "input $id $input",
+            .OpenSaved { saved_id, title } => "saved ${saved_id} ${or_dash(title)}",
             .OpenLocal { request } => "open ${or_dash(request.shell)} ${or_dash(request.command)} ${request.args.len()} ${or_dash(request.cwd)} ${request.cols is .Some(_)} ${or_dash(request.title)}",
             .CloseSession { id } => "close $id",
             .Exec { id, command, timeout_ms, max_bytes } => "exec $id $command $timeout_ms $max_bytes",
@@ -268,4 +269,16 @@ test "modes apply to the new routes" {
     assert outcome(post("/api/v1/sessions/a/wait", "{}", .ReadOnly)) == "wait a - 0 15000 0"
     assert status(post("/api/v1/sessions/a/wait", "{}", .Paused)) == 403
     assert status(delete("/api/v1/sessions/a", .Paused)) == 403
+}
+
+test "only saved SSH sessions can be opened, with full access" {
+    let target = "/api/v1/sessions/ssh"
+    let opens = match post(target, "{\"saved_id\":\"a1\"}", .FullAccess) {
+        .Act { action } => match action { .OpenSaved { saved_id, title } => saved_id == "a1" && title.is_none(), _ => false },
+        _ => false,
+    }
+    assert opens
+    assert status(post(target, "{\"saved_id\":\"a1\"}", .ReadOnly)) == 403
+    assert status(post(target, "{}", .FullAccess)) == 422
+    assert status(post(target, "{\"saved_id\":\"a1\",\"host\":\"evil\"}", .FullAccess)) == 400
 }

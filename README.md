@@ -6,7 +6,7 @@ commands and wait for output, over HTTP on `127.0.0.1` with a bearer token and p
 It speaks the wire format of ams-term's agent API, so the same clients work for those routes.
 
 ```
-Dep { name: "agent", source: .Git { url: "https://github.com/OWNER/blood-agent", tag: "v0.3.0" }, caps: [.Clock, .Net] }
+Dep { name: "agent", source: .Git { url: "https://github.com/OWNER/blood-agent", tag: "v0.4.0" }, caps: [.Clock, .Net] }
 ```
 
 ## Use
@@ -86,6 +86,7 @@ turns the reply into bytes.
 | `POST /api/v1/sessions/{id}/wait` with `{"pattern", "idle_ms", "timeout_ms", "since_seq"}` | Full Access, Read Only |
 | `POST /api/v1/sessions/{id}/input` with `{"text": "...", "keys": ["Enter"]}` | Full Access |
 | `POST /api/v1/sessions/{id}/exec` with `{"command", "timeout_ms", "max_bytes"}` | Full Access |
+| `POST /api/v1/sessions/ssh` with `{"saved_id", "title"}` | Full Access |
 | `POST /api/v1/sessions/local` with `{"shell", "command", "args", "cwd", "cols", "rows", "title"}` | Full Access |
 | `DELETE /api/v1/sessions/{id}` | Full Access |
 

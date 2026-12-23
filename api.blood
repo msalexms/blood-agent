@@ -68,6 +68,9 @@ pub enum Action {
     SendInput { id: str, input: str },
     /// Open a local shell. Answer with [[session_response]] or [[open_failed]].
     OpenLocal { request: LocalRequest },
+    /// Open the SSH session the user saved with this id. Answer with [[session_response]] or
+    /// [[open_failed]].
+    OpenSaved { saved_id: str, title: Option<str> },
     /// Close the terminal. Answer with [[closed_response]] or [[session_not_found]].
     CloseSession { id: str },
     /// Run `command` with an [[Exec]]. Answer with [[command_response]], [[exec_failed]] or
@@ -317,6 +320,19 @@ priv fn open_step(value: std.json.Value) -> Step {
     act(.OpenLocal { request: move request })
 }
 
+/// Only sessions the user saved: an agent can't name a host of its own, nor send a password.
+priv fn open_ssh_step(value: std.json.Value) -> Step {
+    for key in ["host", "port", "username", "password", "key_path"] {
+        if value.get_view(key).is_some() {
+            return reply(error_response(400, "Only saved sessions can be opened: send 'saved_id'"))
+        }
+    }
+    let .Some(id) = text_field(value, "saved_id") else { return wrong_type("saved_id") }
+    let .Some(saved_id) = id else { return reply(error_response(422, "Missing field 'saved_id'")) }
+    let .Some(title) = text_field(value, "title") else { return wrong_type("title") }
+    act(.OpenSaved { saved_id: saved_id.clone(), title: title.clone() })
+}
+
 priv fn clamp_timeout(wanted: Option<u64>, fallback: u64) -> u64 {
     let ms = if wanted is .Some(value) { value } else { fallback }
     std.num.clamp(ms, MIN_TIMEOUT_MS, MAX_TIMEOUT_MS)
@@ -357,6 +373,8 @@ priv fn post_step(head: Head, body: [u8], id: str, leaf: str) -> Step {
             exec_step(value, id)
         } else if leaf == "wait" {
             wait_step(value, id)
+        } else if leaf == "ssh" {
+            open_ssh_step(value)
         } else {
             open_step(value)
         },
@@ -403,14 +421,14 @@ priv fn route(head: Head, body: [u8], mode: Mode) -> Step {
         }
         return act(.ListSessions)
     }
-    if head.path == "/api/v1/sessions/local" {
+    if head.path == "/api/v1/sessions/local" || head.path == "/api/v1/sessions/ssh" {
         if head.method != "POST" {
             return method_not_allowed()
         }
         if permit(mode, true) is .Some(denied) {
             return reply(denied.clone())
         }
-        return post_step(head, body, "", "local")
+        return post_step(head, body, "", if head.path.ends_with("/ssh") { "ssh" } else { "local" })
     }
     let parts = head.path.split("/")
     if parts.len() < 5 || parts.len() > 6 || parts[1] != "api" || parts[2] != "v1" || parts[3] != "sessions" || parts[4].is_empty() {
