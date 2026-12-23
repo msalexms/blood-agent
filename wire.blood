@@ -162,6 +162,34 @@ pub fn input_response(id: str) -> Response {
     ok("{\"ok\":true,\"session_id\":${quote(id)}}")
 }
 
+/// The terminal [[Action]] `OpenLocal` opened.
+pub fn session_response(session: Session) -> Response {
+    ok(session_json(session))
+}
+
+pub fn open_failed(reason: str) -> Response {
+    error_response(500, "Failed to open local session: $reason")
+}
+
+pub fn closed_response(id: str) -> Response {
+    ok("{\"closed\":true,\"session_id\":${quote(id)}}")
+}
+
+pub fn command_response(result: CommandResult) -> Response {
+    let code: str = if result.exit_code is .Some(number) { "$number" } else { "null" }
+    let head = "{\"command\":${quote(result.command)},\"output\":${quote(result.output)},\"exit_code\":$code"
+    let tail = ",\"timed_out\":${result.timed_out},\"truncated\":${result.truncated},\"duration_ms\":${result.duration_ms},\"next_seq\":${result.next_seq}}"
+    ok("$head$tail")
+}
+
+pub fn exec_failed(reason: str) -> Response {
+    error_response(500, "Command execution failed: $reason")
+}
+
+pub fn wait_response(result: WaitResult) -> Response {
+    ok("{\"matched\":${result.matched},\"timed_out\":${result.timed_out},\"text\":${quote(result.text)},\"next_seq\":${result.next_seq}}")
+}
+
 pub fn session_not_found(id: str) -> Response {
     error_response(404, "Session '$id' not found")
 }

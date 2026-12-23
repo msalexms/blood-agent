@@ -1,45 +1,75 @@
 # blood-agent
 
 A local agent API for terminal apps written in [Blood](https://github.com/anomalyco/blood):
-AI tools list the app's terminals, read them and type into them over HTTP on `127.0.0.1`,
-with a bearer token and permission modes. It speaks the wire format of ams-term's agent API,
-so the same clients work for those routes.
+AI tools list the app's terminals, open and close local shells, read them, type into them, run
+commands and wait for output, over HTTP on `127.0.0.1` with a bearer token and permission modes.
+It speaks the wire format of ams-term's agent API, so the same clients work for those routes.
 
 ```
-Dep { name: "agent", source: .Git { url: "https://github.com/OWNER/blood-agent", tag: "v0.1.0" } }
+Dep { name: "agent", source: .Git { url: "https://github.com/OWNER/blood-agent", tag: "v0.2.0" }, caps: [.Clock, .Net] }
 ```
 
 ## Use
 
-The library owns the protocol; your app owns the terminals. Poll the server from your loop,
-do what each request asks and reply:
+The library owns the protocol; your app owns the terminals. Poll the server from your loop, do
+what each request asks and reply. `.Exec` and `.Wait` take longer than one turn: keep a state
+machine and reply when it yields.
 
 ```
-priv fn perform(mut app: App, config: agent.Config, action: agent.Action) -> agent.Response {
-    match action {
-        .Health => agent.health_response(config, app.mode, app.terminal_count()),
-        .ListSessions => agent.sessions_response(app.sessions().view_of()),
-        .ReadScreen { id, tail } => app.screen(id, tail),          // agent.screen_response(..)
-        .ReadOutput { id, since, max_bytes, strip } => app.output(id, since, max_bytes, strip),
-        .SendInput { id, input } => app.type_into(id, input),      // agent.input_response(id)
+priv struct Running { priv conn: u64, priv session: str, priv exec: agent.Exec, priv done: bool }
+
+// Once per turn of the loop.
+for request in server.poll(config, app.mode) {
+    let conn = request.conn
+    match request.action {
+        .Health => server.reply(conn, agent.health_response(config, app.mode, app.count())),
+        .ListSessions => server.reply(conn, agent.sessions_response(app.sessions().view_of())),
+        .ReadScreen { id, tail } => server.reply(conn, app.screen(id, tail)),
+        .ReadOutput { id, since, max_bytes, strip } => server.reply(conn, app.output(id, since, max_bytes, strip)),
+        .SendInput { id, input } => server.reply(conn, app.type_into(id, input)),
+        .OpenLocal { request: wanted } => server.reply(conn, app.open(wanted)),   // agent.session_response(..)
+        .CloseSession { id } => server.reply(conn, app.close(id)),                // agent.closed_response(id)
+        .Exec { id, command, timeout_ms, max_bytes } => {
+            // Unknown `id`: reply agent.session_not_found(id) instead.
+            let run = agent.Exec.new(app.shell(id), command, app.random_token(), timeout_ms, max_bytes, app.output_seq(id), now_ms)
+            app.write(id, run.input())
+            app.execs.push(Running { conn, session: id.clone(), exec: move run, done: false })
+        },
+        .Wait { id, spec } => {
+            let watch = agent.Wait.new(spec, app.output_seq(id), now_ms)
+            // `since_seq` may ask for older output: feed `watch` from your buffer,
+            // starting at `watch.seq()`, then keep it like an exec.
+        },
     }
 }
-
-fn run(mut app: App) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
-    let server = agent.Server.open(7878)?
-    let config = agent.Config { token: .Some(app.token.clone()), version: "1.0.0", port: server.port(), limits: agent.Limits {} }
-    while app.running {
-        for request in server.poll(config, app.mode) {
-            server.reply(request.conn, perform(mut app, config, request.action))
-        }
-        app.frame()
+// `fresh` is what the PTY of each session printed this turn, `seq` the offset just past it.
+for i in 0..app.execs.len() {
+    if !server.is_waiting(app.execs[i].conn) {
+        app.execs[i].done = true                       // the client hung up
+    } else if app.execs[i].exec.feed(fresh.view_of(), seq, now_ms) is .Some(result) {
+        server.reply(app.execs[i].conn, agent.command_response(result))
+        app.execs[i].done = true
     }
-    server.close()
 }
 ```
 
-Answer an unknown terminal with `agent.session_not_found(id)` and a failure with
-`agent.error_response(500, message)`.
+[`e2e/host.blood.in`](e2e/host.blood.in) is a complete host with real ConPTY shells.
+
+What each turn owes an `Exec` or `Wait`:
+
+- Feed it every byte its terminal printed since the last turn, in order and only once, with the
+  offset just past them; feed empty bytes when there are none, or it never times out.
+  `now_ms` is any clock in milliseconds that does not go back.
+- When `feed` returns a result, reply and drop it.
+- When the terminal closes, reply with `exec.finish(false, now_ms)` or `wait.finish()`.
+- When `server.is_waiting(conn)` turns false, drop it. The command keeps running in the shell.
+
+The `token` of an exec must be new each time and made of letters and digits (12 random hex
+digits). It goes into `__AMS_S_<token>__` / `__AMS_E_<token>__` markers, so a host that paints
+an SSH stream can hide the wrapper line with `termstream.EchoFilter` and the same token.
+
+Answer an unknown terminal with `agent.session_not_found(id)`, and failures with
+`agent.open_failed(reason)`, `agent.exec_failed(reason)` or `agent.error_response(500, message)`.
 
 Without the server helper, `agent.handle(bytes, config, mode)` is the whole API as a pure
 function: it says to read more, send a reply, or perform an action. `agent.encode_response`
@@ -53,9 +83,16 @@ turns the reply into bytes.
 | `GET /api/v1/sessions` | Full Access, Read Only |
 | `GET /api/v1/sessions/{id}/screen?tail=N` | Full Access, Read Only |
 | `GET /api/v1/sessions/{id}/output?since=N&max_bytes=N&strip=true` | Full Access, Read Only |
+| `POST /api/v1/sessions/{id}/wait` with `{"pattern", "idle_ms", "timeout_ms", "since_seq"}` | Full Access, Read Only |
 | `POST /api/v1/sessions/{id}/input` with `{"text": "...", "keys": ["Enter"]}` | Full Access |
+| `POST /api/v1/sessions/{id}/exec` with `{"command", "timeout_ms", "max_bytes"}` | Full Access |
+| `POST /api/v1/sessions/local` with `{"shell", "command", "args", "cwd", "cols", "rows", "title"}` | Full Access |
+| `DELETE /api/v1/sessions/{id}` | Full Access |
 
 `keys` are sent before `text`. `POST` bodies need `Content-Type: application/json`.
+`timeout_ms` is kept within 200 to 120000 (30000 for exec and 15000 for wait when absent).
+`pattern` is a plain substring: `is_regex: true` gets 400. `idle_ms` counts only without a
+`pattern`.
 
 ## Security
 
@@ -70,7 +107,20 @@ turns the reply into bytes.
 ## Limits
 
 One request per connection (`Connection: close`), no chunked bodies, no `Expect: 100-continue`.
+At most 16 connections at once, pending execs and waits included.
 `poll` never blocks and there is nothing to wait on, so call it on each turn of your loop.
-A request you never `reply` to holds its connection.
+A request you never `reply` to holds its connection until the client leaves.
 
-`blood test` runs the tests. MIT license.
+Exec reads the output from the raw stream, so it sees what the shell and ConPTY wrote: a line
+wider than the terminal may come back broken at the width, with the character at the break
+repeated (seen with PowerShell and Git bash). A timed out command is not interrupted. Two execs
+in one terminal at the same time interleave. No regular expressions, no SSH session opening,
+no WebSocket or MCP.
+
+## Test
+
+`blood test` runs the unit tests. `e2e.ps1` drives `cmd`, Windows PowerShell, PowerShell 7,
+Git bash and WSL on real ConPTYs; **read the warning at its top first**: antivirus software may
+flag the test host and remove programs it started.
+
+MIT license.

@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.2.0
+
+- Routes: open a local shell, close a terminal, `exec` and `wait`.
+- `Exec` and `Wait`: pure state machines the host drives from its loop.
+- `Server.is_waiting`, and a pending request is dropped when its client disconnects.
+- Breaking: `Action` has four new variants.
+- `cmd` exit codes are read with `%^errorlevel%` (ams-term's `%errorlevel%` expands before the
+  command runs).
+
 ## 0.1.0
 
 First version: health, session list, screen, output and input routes; bearer token and

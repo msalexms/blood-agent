@@ -99,6 +99,38 @@ priv fn drive(mut server: Server) -> Vec<str> needs { std.sys.Net, std.sys.Clock
         seen.push("left ${left.len()}")
     }
 
+    // A reply that comes many polls later, past the io deadline.
+    let brisk = Config { token: .None, version: "1", port, limits: Limits { io_timeout_ms: 20 } }
+    let patient = connect(port)?
+    defer std.sys.Net.close_quiet(move patient)
+    std.sys.Net.send(patient, std.bytes.of_str("GET /api/v1/sessions HTTP/1.1\r\nHost: localhost\r\n\r\n").view_of())?
+    let held = next_request(mut server, brisk, .FullAccess)
+    std.sys.Clock.sleep(std.time.millis(40))
+    let _ = server.poll(brisk, .FullAccess)
+    for request in held {
+        seen.push("still waiting ${server.is_waiting(request.conn)}")
+        server.reply(request.conn, error_response(500, "late"))
+    }
+    seen.push(read_reply(mut server, settings, patient)?)
+
+    // A client that hangs up while the host works is dropped.
+    let impatient = connect(port)?
+    let asked = try std.sys.Net.send(impatient, std.bytes.of_str("GET /api/v1/sessions HTTP/1.1\r\nHost: localhost\r\n\r\n").view_of())
+    let gone = next_request(mut server, brisk, .FullAccess)
+    std.sys.Net.close(move impatient)?
+    asked?
+    for request in gone {
+        for _ in 0..2000 {
+            let _ = server.poll(brisk, .FullAccess)
+            if !server.is_waiting(request.conn) {
+                break
+            }
+            std.sys.Clock.sleep(std.time.millis(1))
+        }
+        seen.push("abandoned ${!server.is_waiting(request.conn)}")
+        server.reply(request.conn, error_response(500, "nobody"))
+    }
+
     // The preferred port is taken: a free one is picked.
     let second = Server.open(port)?
     seen.push("moved ${second.port() != port && second.port() != 0}")
@@ -131,4 +163,7 @@ test "a real loopback round trip" {
     assert seen[4].starts_with("HTTP/1.1 401 Unauthorized\r\n")
     assert seen[5] == "stalled 0 bytes"
     assert seen[seen.len() - 1] == "moved true"
+    assert seen[seen.len() - 2] == "abandoned true"
+    assert seen[seen.len() - 3].starts_with("HTTP/1.1 500 Internal Server Error\r\n")
+    assert seen[seen.len() - 4] == "still waiting true"
 }

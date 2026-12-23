@@ -39,6 +39,19 @@ pub struct Config {
     pub limits: Limits,
 }
 
+/// A local shell the caller asks for. Everything is optional: the host picks its defaults.
+pub struct LocalRequest {
+    /// A shell by name, as the host knows them.
+    pub shell: Option<str>,
+    /// A program to run instead.
+    pub command: Option<str>,
+    pub args: Vec<str>,
+    pub cwd: Option<str>,
+    pub cols: Option<u16>,
+    pub rows: Option<u16>,
+    pub title: Option<str>,
+}
+
 /// What the host has to do before the request can be answered.
 pub enum Action {
     /// Answer with [[health_response]].
@@ -53,6 +66,15 @@ pub enum Action {
     /// Write `input` to the terminal (named keys already encoded). Answer with
     /// [[input_response]] or [[session_not_found]].
     SendInput { id: str, input: str },
+    /// Open a local shell. Answer with [[session_response]] or [[open_failed]].
+    OpenLocal { request: LocalRequest },
+    /// Close the terminal. Answer with [[closed_response]] or [[session_not_found]].
+    CloseSession { id: str },
+    /// Run `command` with an [[Exec]]. Answer with [[command_response]], [[exec_failed]] or
+    /// [[session_not_found]], on this turn or a later one.
+    Exec { id: str, command: str, timeout_ms: u64, max_bytes: u64 },
+    /// Wait with a [[Wait]]. Answer with [[wait_response]] or [[session_not_found]].
+    Wait { id: str, spec: WaitSpec },
 }
 
 pub enum Step {
@@ -184,21 +206,77 @@ priv fn not_found() -> Step {
     reply(error_response(404, "Not found"))
 }
 
-/// The input a request body asks to send: its `keys`, encoded, then its `text`.
-priv fn input_step(head: Head, body: [u8], id: str) -> Step {
+/// The JSON object in the body of a `POST`, or the refusal.
+priv fn json_body(head: Head, body: [u8]) -> Result<std.json.Value, Response> {
     let types = header_values(head, "content-type")
     if types.len() != 1 || lowercase(types[0].split(";")[0].trim()) != "application/json" {
-        return reply(error_response(415, "Expected Content-Type: application/json"))
+        return .Err(error_response(415, "Expected Content-Type: application/json"))
     }
     let text: str = try { std.text.from_utf8_slice(body)? } catch {
-        std.Malformed { .. } => return reply(error_response(400, "Request body is not UTF-8"))
+        std.Malformed { .. } => return .Err(error_response(400, "Request body is not UTF-8"))
     }
     let parsed: Option<std.json.Value> = try { .Some(std.json.Value.parse(text)?) } catch { std.json.Bad { .. } => .None }
-    let .Some(value) = move parsed else { return reply(error_response(400, "Request body is not valid JSON")) }
-    let wrong = "Expected an object with a string 'text' and/or a string array 'keys'"
+    let .Some(value) = move parsed else { return .Err(error_response(400, "Request body is not valid JSON")) }
     if !(value is .Object { .. }) {
-        return reply(error_response(422, wrong))
+        return .Err(error_response(422, "Request body must be a JSON object"))
     }
+    .Ok(move value)
+}
+
+/// The field `key`: `.None` when it has the wrong type, `.Some(.None)` when absent or null.
+priv fn text_field(value: std.json.Value, key: str) -> Option<Option<str>> {
+    let .Some(field) = value.get_view(key) else { return .Some(.None) }
+    match field {
+        .Null => .Some(.None),
+        .Str { value: text } => .Some(.Some(text.clone())),
+        _ => .None,
+    }
+}
+
+priv fn number_field(value: std.json.Value, key: str) -> Option<Option<u64>> {
+    let .Some(field) = value.get_view(key) else { return .Some(.None) }
+    match field {
+        .Null => .Some(.None),
+        _ => match field.as_u64() {
+            .Some(number) => .Some(.Some(number)),
+            .None => .None,
+        },
+    }
+}
+
+/// A terminal dimension: a number that fits in 16 bits.
+priv fn size_field(value: std.json.Value, key: str) -> Option<Option<u16>> {
+    let .Some(number) = number_field(value, key) else { return .None }
+    let .Some(wide) = number else { return .Some(.None) }
+    if wide > 65535 {
+        return .None
+    }
+    .Some(.Some(wide.to_u16()))
+}
+
+/// A list of strings, empty when absent.
+priv fn list_field(value: std.json.Value, key: str) -> Option<Vec<str>> {
+    let found: Vec<str> = []
+    let .Some(field) = value.get_view(key) else { return .Some(move found) }
+    match field {
+        .List { items } => {
+            for item in items.view_of() {
+                let .Some(text) = item.as_str() else { return .None }
+                found.push(text.clone())
+            }
+            .Some(move found)
+        },
+        _ => .None,
+    }
+}
+
+priv fn wrong_type(key: str) -> Step {
+    reply(error_response(422, "Field '$key' has the wrong type or is out of range"))
+}
+
+/// The input a request body asks to send: its `keys`, encoded, then its `text`.
+priv fn input_step(value: std.json.Value, id: str) -> Step {
+    let wrong = "Expected an object with a string 'text' and/or a string array 'keys'"
     let given: bool = false
     let input: str = ""
     if value.get_view("keys") is .Some(keys) {
@@ -216,15 +294,10 @@ priv fn input_step(head: Head, body: [u8], id: str) -> Step {
             _ => return reply(error_response(422, wrong)),
         }
     }
-    if value.get_view("text") is .Some(typed) {
-        match typed {
-            .Null => {},
-            .Str { value: typed_text } => {
-                input.push(typed_text)
-                given = true
-            },
-            _ => return reply(error_response(422, wrong)),
-        }
+    let .Some(typed) = text_field(value, "text") else { return reply(error_response(422, wrong)) }
+    if typed is .Some(text) {
+        input.push(text)
+        given = true
     }
     if !given {
         return reply(error_response(400, "Provide 'text' and/or 'keys'"))
@@ -232,17 +305,76 @@ priv fn input_step(head: Head, body: [u8], id: str) -> Step {
     act(.SendInput { id: id.clone(), input: move input })
 }
 
+priv fn open_step(value: std.json.Value) -> Step {
+    let .Some(shell) = text_field(value, "shell") else { return wrong_type("shell") }
+    let .Some(command) = text_field(value, "command") else { return wrong_type("command") }
+    let .Some(args) = list_field(value, "args") else { return wrong_type("args") }
+    let .Some(cwd) = text_field(value, "cwd") else { return wrong_type("cwd") }
+    let .Some(cols) = size_field(value, "cols") else { return wrong_type("cols") }
+    let .Some(rows) = size_field(value, "rows") else { return wrong_type("rows") }
+    let .Some(title) = text_field(value, "title") else { return wrong_type("title") }
+    let request = LocalRequest { shell: shell.clone(), command: command.clone(), args: args.clone(), cwd: cwd.clone(), cols, rows, title: title.clone() }
+    act(.OpenLocal { request: move request })
+}
+
+priv fn clamp_timeout(wanted: Option<u64>, fallback: u64) -> u64 {
+    let ms = if wanted is .Some(value) { value } else { fallback }
+    std.num.clamp(ms, MIN_TIMEOUT_MS, MAX_TIMEOUT_MS)
+}
+
+priv fn exec_step(value: std.json.Value, id: str) -> Step {
+    let .Some(command) = text_field(value, "command") else { return wrong_type("command") }
+    let .Some(text) = command else { return reply(error_response(422, "Missing field 'command'")) }
+    let .Some(timeout) = number_field(value, "timeout_ms") else { return wrong_type("timeout_ms") }
+    let .Some(wanted) = number_field(value, "max_bytes") else { return wrong_type("max_bytes") }
+    let max_bytes = if wanted is .Some(bytes) { std.num.clamp(bytes, 1, MAX_OUTPUT_BYTES) } else { DEFAULT_MAX_BYTES }
+    act(.Exec { id: id.clone(), command: text.clone(), timeout_ms: clamp_timeout(timeout, DEFAULT_COMMAND_TIMEOUT_MS), max_bytes })
+}
+
+priv fn wait_step(value: std.json.Value, id: str) -> Step {
+    if value.get_view("is_regex") is .Some(field) {
+        match field {
+            .Bool { value: regex } => if regex {
+                return reply(error_response(400, "Regular expressions are not supported: send a plain substring as 'pattern' without 'is_regex'"))
+            },
+            _ => return wrong_type("is_regex"),
+        }
+    }
+    let .Some(pattern) = text_field(value, "pattern") else { return wrong_type("pattern") }
+    let .Some(idle_ms) = number_field(value, "idle_ms") else { return wrong_type("idle_ms") }
+    let .Some(timeout) = number_field(value, "timeout_ms") else { return wrong_type("timeout_ms") }
+    let .Some(since_seq) = number_field(value, "since_seq") else { return wrong_type("since_seq") }
+    let spec = WaitSpec { pattern: pattern.clone(), idle_ms, timeout_ms: clamp_timeout(timeout, DEFAULT_WAIT_TIMEOUT_MS), since_seq }
+    act(.Wait { id: id.clone(), spec: move spec })
+}
+
+priv fn post_step(head: Head, body: [u8], id: str, leaf: str) -> Step {
+    match json_body(head, body) {
+        .Err(refusal) => reply(refusal.clone()),
+        .Ok(value) => if leaf == "input" {
+            input_step(value, id)
+        } else if leaf == "exec" {
+            exec_step(value, id)
+        } else if leaf == "wait" {
+            wait_step(value, id)
+        } else {
+            open_step(value)
+        },
+    }
+}
+
 priv fn session_step(head: Head, body: [u8], mode: Mode, id: str, leaf: str) -> Step {
-    let writes = leaf == "input"
-    let wanted = if writes { "POST" } else { "GET" }
+    let posts = leaf == "input" || leaf == "exec" || leaf == "wait"
+    let wanted = if posts { "POST" } else { "GET" }
     if head.method != wanted {
         return method_not_allowed()
     }
-    if permit(mode, writes) is .Some(denied) {
+    // Waiting only reads, although it is a `POST`.
+    if permit(mode, leaf == "input" || leaf == "exec") is .Some(denied) {
         return reply(denied.clone())
     }
-    if writes {
-        return input_step(head, body, id)
+    if posts {
+        return post_step(head, body, id, leaf)
     }
     if leaf == "screen" {
         let .Some(tail) = query_number(head.query, "tail", 0) else { return bad_query() }
@@ -271,15 +403,33 @@ priv fn route(head: Head, body: [u8], mode: Mode) -> Step {
         }
         return act(.ListSessions)
     }
-    let parts = head.path.split("/")
-    if parts.len() != 6 || parts[1] != "api" || parts[2] != "v1" || parts[3] != "sessions" || parts[4].is_empty() {
-        return not_found()
+    if head.path == "/api/v1/sessions/local" {
+        if head.method != "POST" {
+            return method_not_allowed()
+        }
+        if permit(mode, true) is .Some(denied) {
+            return reply(denied.clone())
+        }
+        return post_step(head, body, "", "local")
     }
-    let leaf: str = parts[5].clone()
-    if leaf != "screen" && leaf != "output" && leaf != "input" {
+    let parts = head.path.split("/")
+    if parts.len() < 5 || parts.len() > 6 || parts[1] != "api" || parts[2] != "v1" || parts[3] != "sessions" || parts[4].is_empty() {
         return not_found()
     }
     let .Some(id) = percent_decode(parts[4], false) else { return not_found() }
+    if parts.len() == 5 {
+        if head.method != "DELETE" {
+            return method_not_allowed()
+        }
+        if permit(mode, true) is .Some(denied) {
+            return reply(denied.clone())
+        }
+        return act(.CloseSession { id: id.clone() })
+    }
+    let leaf: str = parts[5].clone()
+    if leaf != "screen" && leaf != "output" && leaf != "input" && leaf != "exec" && leaf != "wait" {
+        return not_found()
+    }
     session_step(head, body, mode, id, leaf)
 }
 

@@ -1,0 +1,414 @@
+/// Running a command and waiting for output, as pure state machines: the host types what they
+/// say, feeds them the terminal's output and the time on each turn of its loop, and replies when
+/// they yield a result. Ported from `run_command` and `wait_for_output` of `ams-core`.
+namespace agent
+
+/// `timeout_ms` of an exec that does not give one.
+pub const DEFAULT_COMMAND_TIMEOUT_MS: u64 = 30000
+/// `timeout_ms` of a wait that does not give one.
+pub const DEFAULT_WAIT_TIMEOUT_MS: u64 = 15000
+/// Bounds the API puts on `timeout_ms`.
+pub const MIN_TIMEOUT_MS: u64 = 200
+pub const MAX_TIMEOUT_MS: u64 = 120000
+
+/// Output without a newline past this is taken as it is.
+priv const MAX_PARTIAL_LINE: u64 = 65536
+/// A wait keeps the last this many bytes of text.
+priv const MAX_WAIT_TEXT: u64 = 4194304
+
+/// What happened to a command.
+pub struct CommandResult {
+    pub command: str,
+    /// Plain text, trimmed. After a timeout, what had arrived.
+    pub output: str,
+    pub exit_code: Option<i32>,
+    pub timed_out: bool,
+    /// Output was dropped to fit `max_bytes`.
+    pub truncated: bool,
+    pub duration_ms: u64,
+    /// Offset just past the last output byte looked at.
+    pub next_seq: u64,
+}
+
+/// What a wait waits for.
+pub struct WaitSpec {
+    /// A substring of the plain output.
+    pub pattern: Option<str>,
+    /// Without a `pattern`: stop once some output came and then none for this long.
+    pub idle_ms: Option<u64>,
+    pub timeout_ms: u64,
+    /// The first output byte to look at; `.None` for output from now on.
+    pub since_seq: Option<u64>,
+}
+
+pub struct WaitResult {
+    pub matched: bool,
+    pub timed_out: bool,
+    pub text: str,
+    pub next_seq: u64,
+}
+
+/// The line to type to run `command` in `shell` between two markers that carry `token`. The
+/// line itself never contains a whole marker, so its echo is not taken for one.
+pub fn wrap_command(shell: Shell, command: str, token: str) -> str {
+    let n = command.len()
+    while n > 0 && (command.byte(n - 1) == '\r' || command.byte(n - 1) == '\n') {
+        n -= 1
+    }
+    let cmd: str = command[0..n].clone()
+    match shell {
+        .PowerShell | .Pwsh => {
+            let begin = "Write-Output ('__AMS_S_' + '${token}__'); $$global:LASTEXITCODE = 0; $$__ams_ec = 0; try { "
+            let check = "; if ($$null -ne $$LASTEXITCODE -and $$LASTEXITCODE -ne 0) { $$__ams_ec = [int]$$LASTEXITCODE } elseif (-not $$?) { $$__ams_ec = 1 } } catch { Write-Error $$_; $$__ams_ec = 1 }"
+            "$begin$cmd$check; Write-Output ('__AMS_E_' + '${token}__:' + $$__ams_ec)\r\n"
+        },
+        .Cmd => "echo __AMS_^S_${token}__ & ($cmd) & call echo __AMS_^E_${token}__:%^errorlevel%\r\n",
+        // The leading space keeps the line out of history where `HISTCONTROL` says so.
+        .Wsl { .. } | .Bash | .PosixSsh => " printf '\\n__AMS_S_%s__\\n' '$token'; $cmd; printf '\\n__AMS_E_%s__:%d\\n' '$token' $$?\n",
+    }
+}
+
+/// Plain text of a byte stream, built a line at a time so escape sequences are never cut in two.
+priv struct Transcript {
+    /// Stripped text of the lines that are complete.
+    priv text: std.bytes.Bytes,
+    /// Raw bytes after the last newline.
+    priv partial: std.bytes.Bytes,
+}
+
+priv fn transcript() -> Transcript {
+    Transcript { text: std.bytes.Bytes.new(), partial: std.bytes.Bytes.new() }
+}
+
+/// Moves a cut back to the start of the UTF-8 character it falls in.
+priv fn char_start(data: [u8], at: u64) -> u64 {
+    let i = std.num.min(at, data.len())
+    while i > 0 && i < data.len() && (data[i] & 0xc0) == 0x80 {
+        i -= 1
+    }
+    i
+}
+
+priv fn Transcript.push(mut t: Transcript, bytes: [u8]) {
+    t.partial.push_bytes(bytes)
+    let end = t.partial.len()
+    while end > 0 && t.partial.byte(end - 1) != '\n' {
+        end -= 1
+    }
+    if end == 0 {
+        if t.partial.len() <= MAX_PARTIAL_LINE {
+            return
+        }
+        end = char_start(t.partial.view_of(), t.partial.len() - 64)
+    }
+    let plain = strip_ansi(t.partial.view_of()[0..end])
+    t.text.push_str(plain)
+    t.partial.consume(end)
+}
+
+/// Appends the unfinished line to the text. The caller truncates back to the returned length.
+priv fn Transcript.open(mut t: Transcript) -> u64 {
+    let mark = t.text.len()
+    let plain = strip_ansi(t.partial.view_of())
+    t.text.push_str(plain)
+    mark
+}
+
+priv fn find_in(t: Transcript, from: u64, needle: str) -> Option<u64> {
+    let len = t.text.len()
+    let start = std.num.min(from, len)
+    let at = std.bytes.find(t.text.view_of(), start, len, std.bytes.of_str(needle))
+    if at < len {
+        .Some(at)
+    } else {
+        .None
+    }
+}
+
+priv fn piece(t: Transcript, from: u64, to: u64) -> str {
+    let text: str = std.text.from_utf8_lossy(t.text.view_of()[from..to])
+    text.trim().clone()
+}
+
+/// A command in flight in one terminal. Make it, type [[Exec.input]], then call [[Exec.feed]]
+/// until it returns the result.
+pub struct Exec {
+    priv command: str,
+    priv input: str,
+    priv start: str,
+    priv end: str,
+    priv out: Transcript,
+    /// Where the output begins, once the begin marker is in a complete line.
+    priv body: Option<u64>,
+    /// Text before this has no end marker.
+    priv scanned: u64,
+    priv started_ms: u64,
+    priv timeout_ms: u64,
+    priv max_bytes: u64,
+    priv seq: u64,
+    priv truncated: bool,
+}
+
+/// `token` must be new for each command, from letters and digits only (12 random hex digits
+/// do). `seq` is the offset of the next byte the terminal will produce.
+pub fn Exec.new(shell: Shell, command: str, token: str, timeout_ms: u64, max_bytes: u64, seq: u64, now_ms: u64) -> Exec {
+    Exec {
+        command: command.clone(),
+        input: wrap_command(shell, command, token),
+        start: "__AMS_S_${token}__",
+        end: "__AMS_E_${token}__:",
+        out: transcript(),
+        body: .None,
+        scanned: 0,
+        started_ms: now_ms,
+        timeout_ms: std.num.max(timeout_ms, MIN_TIMEOUT_MS),
+        max_bytes: std.num.max(max_bytes, 1),
+        seq,
+        truncated: false,
+    }
+}
+
+/// What to write to the terminal, once, before feeding its output.
+pub fn Exec.input(exec: Exec) -> str {
+    exec.input.clone()
+}
+
+struct EndMark {
+    at: u64,
+    code: Option<i32>,
+}
+
+/// The first end marker at or after `from` with its exit code. The digits must be followed by
+/// something, or more of them may be on the way, unless this is the last look.
+priv fn find_end(exec: Exec, from: u64, last: bool) -> Option<EndMark> {
+    let at = from
+    let data_len = exec.out.text.len()
+    while find_in(exec.out, at, exec.end) is .Some(found) {
+        let first = found + exec.end.len()
+        let i = first
+        if i < data_len && exec.out.text.byte(i) == '-' {
+            i += 1
+        }
+        let digits_from = i
+        while i < data_len && exec.out.text.byte(i) >= '0' && exec.out.text.byte(i) <= '9' {
+            i += 1
+        }
+        if i == data_len && !last {
+            return .None
+        }
+        if i > digits_from {
+            return .Some(EndMark { at: found, code: exit_code(piece(exec.out, first, i)) })
+        }
+        at = first
+    }
+    .None
+}
+
+priv fn exit_code(text: str) -> Option<i32> {
+    let code: i64 = try { std.text.parse_i64(text)? } catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow { .. } => return .None,
+    }
+    if code < -2147483648 || code > 4294967295 {
+        return .None
+    }
+    // Windows reports some exit codes as unsigned.
+    let signed = if code > 2147483647 { code - 4294967296 } else { code }
+    .Some(signed.to_i32())
+}
+
+priv fn Exec.result(mut exec: Exec, from: u64, to: u64, code: Option<i32>, timed_out: bool, now_ms: u64) -> CommandResult {
+    let output = piece(exec.out, from, to)
+    let truncated = exec.truncated
+    if output.len() > exec.max_bytes {
+        let cut = exec.max_bytes
+        while cut > 0 && !output.is_char_boundary(cut) {
+            cut -= 1
+        }
+        output = output[0..cut].clone()
+        truncated = true
+    }
+    CommandResult {
+        command: exec.command.clone(),
+        output: move output,
+        exit_code: code,
+        timed_out,
+        truncated,
+        duration_ms: now_ms - exec.started_ms,
+        next_seq: exec.seq,
+    }
+}
+
+/// Drops the middle of the text once it is well past `max_bytes`, keeping where the output
+/// starts and the latest bytes, where the end marker will be.
+priv fn Exec.bound(mut exec: Exec) {
+    let reserve = exec.start.len() + exec.end.len() + 512
+    let len = exec.out.text.len()
+    if len <= exec.max_bytes + reserve {
+        return
+    }
+    let body = if exec.body is .Some(at) { at } else { 0 }
+    let head = char_start(exec.out.text.view_of(), body + exec.max_bytes)
+    let tail = char_start(exec.out.text.view_of(), len - reserve)
+    if tail <= head {
+        return
+    }
+    let kept = std.bytes.Bytes.new()
+    kept.push_bytes(exec.out.text.view_of()[0..head])
+    kept.push_bytes(exec.out.text.view_of()[tail..len])
+    exec.out.text = move kept
+    exec.scanned = head
+    exec.truncated = true
+}
+
+priv fn Exec.scan(mut exec: Exec, now_ms: u64) -> Option<CommandResult> {
+    let mark = exec.out.open()
+    let body = exec.body
+    if body is .None && find_in(exec.out, 0, exec.start) is .Some(at) {
+        body = .Some(at + exec.start.len())
+        // Remember it only when it sits in text that will not be rewritten.
+        if at + exec.start.len() <= mark {
+            exec.body = body
+        }
+    }
+    let done: Option<CommandResult> = .None
+    if body is .Some(from) {
+        let back = exec.end.len() + 16
+        let resume = if exec.scanned > back { exec.scanned - back } else { 0 }
+        if find_end(exec, std.num.max(from, resume), false) is .Some(found) {
+            done = .Some(exec.result(from, found.at, found.code, false, now_ms))
+        }
+    }
+    exec.out.text.truncate(mark)
+    if done is .None {
+        exec.scanned = mark
+        exec.bound()
+    }
+    done
+}
+
+/// Takes the terminal output that arrived since the last call (possibly none) and the offset
+/// just past it. Returns the result once the command ends or its time runs out; drop the
+/// `Exec` then. Call it every turn, with no bytes when there are none, so timeouts fire.
+pub fn Exec.feed(mut exec: Exec, bytes: [u8], next_seq: u64, now_ms: u64) -> Option<CommandResult> {
+    if bytes.len() > 0 {
+        exec.out.push(bytes)
+        exec.seq = next_seq
+        if exec.scan(now_ms) is .Some(result) {
+            return .Some(result.clone())
+        }
+    }
+    if now_ms - exec.started_ms >= exec.timeout_ms {
+        return .Some(exec.finish(true, now_ms))
+    }
+    .None
+}
+
+/// Gives up on the command, because the terminal closed (`timed_out` false) or for the host's
+/// own reasons, with whatever output arrived. The command is not interrupted.
+pub fn Exec.finish(mut exec: Exec, timed_out: bool, now_ms: u64) -> CommandResult {
+    let mark = exec.out.open()
+    let body = exec.body
+    if body is .None && find_in(exec.out, 0, exec.start) is .Some(at) {
+        body = .Some(at + exec.start.len())
+    }
+    let end = exec.out.text.len()
+    let result: CommandResult = if body is .Some(from) {
+        if find_end(exec, from, true) is .Some(found) {
+            exec.result(from, found.at, found.code, false, now_ms)
+        } else {
+            exec.result(from, end, .None, timed_out, now_ms)
+        }
+    } else {
+        exec.result(0, end, .None, timed_out, now_ms)
+    }
+    exec.out.text.truncate(mark)
+    result
+}
+
+/// A wait in flight on one terminal.
+pub struct Wait {
+    priv pattern: Option<str>,
+    priv idle_ms: Option<u64>,
+    priv timeout_ms: u64,
+    priv started_ms: u64,
+    priv changed_ms: u64,
+    priv seq: u64,
+    priv out: Transcript,
+    priv scanned: u64,
+    priv any: bool,
+}
+
+/// `seq` is the offset of the next byte the terminal will produce. When the spec asks for older
+/// output, [[Wait.seq]] says so: feed it from the terminal's buffer first.
+pub fn Wait.new(spec: WaitSpec, seq: u64, now_ms: u64) -> Wait {
+    let from = if spec.since_seq is .Some(since) { std.num.min(since, seq) } else { seq }
+    Wait {
+        pattern: spec.pattern.clone(),
+        idle_ms: spec.idle_ms,
+        timeout_ms: std.num.max(spec.timeout_ms, 100),
+        started_ms: now_ms,
+        changed_ms: now_ms,
+        seq: from,
+        out: transcript(),
+        scanned: 0,
+        any: false,
+    }
+}
+
+/// The offset of the first byte not fed yet.
+pub fn Wait.seq(wait: Wait) -> u64 {
+    wait.seq
+}
+
+priv fn Wait.report(mut wait: Wait, matched: bool, timed_out: bool) -> WaitResult {
+    let mark = wait.out.open()
+    let text: str = std.text.from_utf8_lossy(wait.out.text.view_of())
+    wait.out.text.truncate(mark)
+    WaitResult { matched, timed_out, text: move text, next_seq: wait.seq }
+}
+
+priv fn Wait.found(mut wait: Wait) -> bool {
+    let mark = wait.out.open()
+    let found = false
+    if wait.pattern is .Some(wanted) && !wanted.is_empty() {
+        let resume = if wait.scanned > wanted.len() { wait.scanned - wanted.len() } else { 0 }
+        found = find_in(wait.out, resume, wanted).is_some()
+    }
+    wait.out.text.truncate(mark)
+    wait.scanned = mark
+    found
+}
+
+/// Takes new output (possibly none) as [[Exec.feed]] does; the result ends the wait.
+pub fn Wait.feed(mut wait: Wait, bytes: [u8], next_seq: u64, now_ms: u64) -> Option<WaitResult> {
+    if bytes.len() > 0 {
+        wait.seq = next_seq
+        if !strip_ansi(bytes).is_empty() {
+            wait.any = true
+            wait.changed_ms = now_ms
+        }
+        wait.out.push(bytes)
+        if wait.found() {
+            return .Some(wait.report(true, false))
+        }
+        let len = wait.out.text.len()
+        if len > MAX_WAIT_TEXT {
+            let cut = char_start(wait.out.text.view_of(), len - MAX_WAIT_TEXT)
+            wait.out.text.consume(cut)
+            wait.scanned = 0
+        }
+    }
+    if wait.pattern is .None && wait.idle_ms is .Some(idle) && wait.any && now_ms - wait.changed_ms >= idle {
+        return .Some(wait.report(true, false))
+    }
+    if now_ms - wait.started_ms >= wait.timeout_ms {
+        return .Some(wait.report(false, true))
+    }
+    .None
+}
+
+/// Ends the wait early, because the terminal closed.
+pub fn Wait.finish(mut wait: Wait) -> WaitResult {
+    wait.report(false, false)
+}

@@ -150,7 +150,16 @@ pub fn Server.poll(mut server: Server, config: Config, mode: Mode) -> Vec<Pendin
     let pending: Vec<Pending> = []
     for i in 0..server.slots.len() {
         let phase = server.slots[i].phase
-        if phase == .Free || phase == .Waiting {
+        if phase == .Free {
+            continue
+        }
+        if phase == .Waiting {
+            // No deadline while the host works, but notice a client that hung up.
+            if !server.receive(i) {
+                server.drop_slot(i)
+            } else {
+                server.slots[i].input.clear()
+            }
             continue
         }
         if now >= server.slots[i].deadline {
@@ -184,6 +193,17 @@ pub fn Server.poll(mut server: Server, config: Config, mode: Mode) -> Vec<Pendin
         }
     }
     pending
+}
+
+/// Whether the request `conn` still has a client waiting for [[Server.reply]]. Turns false when
+/// the client disconnects, as seen by [[Server.poll]]: drop its [[Exec]] or [[Wait]] then.
+pub fn Server.is_waiting(server: Server, conn: u64) -> bool {
+    for i in 0..server.slots.len() {
+        if server.slots[i].phase == .Waiting && server.slots[i].id == conn {
+            return true
+        }
+    }
+    false
 }
 
 /// Answers the [[Pending]] request `conn`; the next [[Server.poll]] calls finish sending it. A

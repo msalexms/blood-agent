@@ -1,0 +1,144 @@
+namespace agent
+
+priv const TOKEN: str = "abc123"
+priv const BEGIN: str = "__AMS_S_abc123__"
+priv const END: str = "__AMS_E_abc123__:"
+
+priv fn run(shell: Shell) -> Exec {
+    Exec.new(shell, "echo hi\n", TOKEN, 1000, 100, 50, 10)
+}
+
+priv fn feed(mut exec: Exec, text: str, now: u64) -> str {
+    match exec.feed(std.bytes.of_str(text).view_of(), 50 + text.len(), now) {
+        .Some(result) => summary(result),
+        .None => "pending",
+    }
+}
+
+priv fn summary(result: CommandResult) -> str {
+    let code: str = if result.exit_code is .Some(n) { "$n" } else { "-" }
+    "[${result.output}] $code ${result.timed_out} ${result.truncated}"
+}
+
+test "wrappers never contain a whole marker" {
+    for shell in [Shell.PowerShell, Shell.Pwsh, Shell.Cmd, Shell.Wsl { distro: "d" }, Shell.Bash, Shell.PosixSsh] {
+        let line = wrap_command(shell, "dir\r\n", TOKEN)
+        assert !line.contains(BEGIN)
+        assert !line.contains(END)
+        assert line.contains("dir")
+        assert line.ends_with("\n")
+    }
+    assert wrap_command(.Cmd, "dir", TOKEN) == "echo __AMS_^S_abc123__ & (dir) & call echo __AMS_^E_abc123__:%^errorlevel%\r\n"
+    assert wrap_command(.Bash, "ls", TOKEN) == " printf '\\n__AMS_S_%s__\\n' 'abc123'; ls; printf '\\n__AMS_E_%s__:%d\\n' 'abc123' $$?\n"
+    assert wrap_command(.Pwsh, "ls", TOKEN).starts_with("Write-Output ('__AMS_S_' + 'abc123__'); $$global:LASTEXITCODE = 0;")
+}
+
+test "output is cut out between the markers, echo and colors gone" {
+    let exec = run(.Bash)
+    let echo = "$$ ${exec.input()}"
+    assert feed(mut exec, echo, 11) == "pending"
+    assert feed(mut exec, "\r\n$BEGIN\r\n\x1b[32mhi\x1b[0m\r\nthere\r\n\r\n${END}0\r\n$$ ", 12) == "[hi\nthere] 0 false false"
+}
+
+test "bytes may arrive one at a time" {
+    let all = "junk\r\n$BEGIN\r\n\x1b]0;title\x07hé\r\n${END}127\r\n"
+    let data = std.bytes.of_str(all)
+    let exec = run(.Bash)
+    let results: Vec<str> = []
+    for i in 0..data.len() {
+        if exec.feed(data.view_of()[i..i + 1], i + 1, 11) is .Some(result) {
+            results.push("${summary(result)} at ${result.next_seq}")
+        }
+    }
+    assert results.len() >= 1
+    // The code is complete only once something follows it.
+    assert results[0] == "[hé] 127 false false at ${data.len()}"
+}
+
+test "screen redraws with no newline around the markers" {
+    let exec = run(.Cmd)
+    assert feed(mut exec, "$BEGIN \x1b[4;1Hhi\r\n${END}-5\x1b[6;1HC:\\>", 11) == "[hi] -5 false false"
+}
+
+test "timeouts keep what arrived" {
+    let exec = run(.Bash)
+    assert feed(mut exec, "echoed line\r\n$BEGIN\r\npartial", 11) == "pending"
+    assert feed(mut exec, "", 1009) == "pending"
+    assert feed(mut exec, "", 1010) == "[partial] - true false"
+    // Nothing marked at all.
+    let silent = run(.Bash)
+    assert feed(mut silent, "busy\r\n", 11) == "pending"
+    assert feed(mut silent, "", 5000) == "[busy] - true false"
+    // A terminal that closed.
+    let closed = run(.Bash)
+    assert feed(mut closed, "$BEGIN\r\nbye\r\n", 11) == "pending"
+    assert summary(closed.finish(false, 20)) == "[bye] - false false"
+    // The exit code was the very last thing.
+    let last = run(.Bash)
+    assert feed(mut last, "$BEGIN\r\n${END}3", 11) == "pending"
+    assert summary(last.finish(false, 20)) == "[] 3 false false"
+}
+
+test "large output is bounded and still finishes" {
+    let exec = run(.Bash)
+    assert feed(mut exec, "$BEGIN\r\n", 11) == "pending"
+    let line = "0123456789abcdefghijklmnopqrstuvwxyz\r\n"
+    for _ in 0..2000 {
+        assert feed(mut exec, line, 12) == "pending"
+    }
+    assert exec.out.text.len() < 2000
+    let done = feed(mut exec, "${END}0\r\n", 13)
+    assert done.starts_with("[0123456789abcdefghijklmnopqrstuvwxyz\n")
+    assert done.ends_with("] 0 false true")
+    assert done.len() == 100 + "[] 0 false true".len()
+}
+
+test "a huge first chunk is truncated to max_bytes" {
+    let exec = run(.Bash)
+    let done = feed(mut exec, "$BEGIN\r\n${std.text.repeat("é", 400)}\r\n${END}0\r\n", 11)
+    assert done == "[${std.text.repeat("é", 50)}] 0 false true"
+}
+
+priv fn spec(pattern: Option<str>, idle: Option<u64>, since: Option<u64>) -> WaitSpec {
+    WaitSpec { pattern: pattern.clone(), idle_ms: idle, timeout_ms: 1000, since_seq: since }
+}
+
+priv fn poll_wait(mut wait: Wait, text: str, now: u64) -> str {
+    match wait.feed(std.bytes.of_str(text).view_of(), wait.seq() + text.len(), now) {
+        .Some(result) => "${result.matched} ${result.timed_out} [${result.text}] ${result.next_seq}",
+        .None => "pending",
+    }
+}
+
+test "waiting for a substring split across chunks and colors" {
+    let wait = Wait.new(spec(.Some("ready now"), .Some(1), .None), 100, 0)
+    assert wait.seq() == 100
+    assert poll_wait(mut wait, "server \x1b[32mrea", 1) == "pending"
+    // Idle does not count while there is a pattern.
+    assert poll_wait(mut wait, "", 500) == "pending"
+    assert poll_wait(mut wait, "dy\x1b[0m now\r\n", 501) == "true false [server ready now\n] 127"
+}
+
+test "waiting for the output to settle" {
+    let wait = Wait.new(spec(.None, .Some(50), .Some(3)), 10, 0)
+    assert wait.seq() == 3
+    // Nothing yet: idle alone does not end it.
+    assert poll_wait(mut wait, "", 200) == "pending"
+    assert poll_wait(mut wait, "abc", 210) == "pending"
+    assert poll_wait(mut wait, "", 259) == "pending"
+    assert poll_wait(mut wait, "", 260) == "true false [abc] 6"
+}
+
+test "a wait times out and ignores a future since_seq" {
+    let wait = Wait.new(spec(.Some("never"), .None, .Some(999)), 10, 5)
+    assert wait.seq() == 10
+    assert poll_wait(mut wait, "x", 6) == "pending"
+    assert poll_wait(mut wait, "", 1005) == "false true [x] 11"
+}
+
+test "results have the wire shape" {
+    let result = CommandResult { command: "c", output: "o\n", exit_code: .None, timed_out: true, truncated: false, duration_ms: 5, next_seq: 9 }
+    assert command_response(result).body == "{\"command\":\"c\",\"output\":\"o\\n\",\"exit_code\":null,\"timed_out\":true,\"truncated\":false,\"duration_ms\":5,\"next_seq\":9}"
+    assert wait_response(WaitResult { matched: true, timed_out: false, text: "t", next_seq: 2 }).body == "{\"matched\":true,\"timed_out\":false,\"text\":\"t\",\"next_seq\":2}"
+    assert closed_response("a").body == "{\"closed\":true,\"session_id\":\"a\"}"
+}

@@ -37,6 +37,14 @@ priv fn message(answer: Step) -> str {
     }
 }
 
+priv fn or_dash(text: Option<str>) -> str {
+    if text is .Some(value) { value.clone() } else { "-" }
+}
+
+priv fn or_zero(number: Option<u64>) -> u64 {
+    if number is .Some(value) { value } else { 0 }
+}
+
 /// A short description of the action, or the status of the reply.
 priv fn outcome(answer: Step) -> str {
     match answer {
@@ -48,6 +56,10 @@ priv fn outcome(answer: Step) -> str {
             .ReadScreen { id, tail } => "screen $id $tail",
             .ReadOutput { id, since, max_bytes, strip } => "output $id $since $max_bytes $strip",
             .SendInput { id, input } => "input $id $input",
+            .OpenLocal { request } => "open ${or_dash(request.shell)} ${or_dash(request.command)} ${request.args.len()} ${or_dash(request.cwd)} ${request.cols is .Some(_)} ${or_dash(request.title)}",
+            .CloseSession { id } => "close $id",
+            .Exec { id, command, timeout_ms, max_bytes } => "exec $id $command $timeout_ms $max_bytes",
+            .Wait { id, spec } => "wait $id ${or_dash(spec.pattern)} ${or_zero(spec.idle_ms)} ${spec.timeout_ms} ${or_zero(spec.since_seq)}",
         },
     }
 }
@@ -70,7 +82,8 @@ test "bad queries, paths and methods" {
     assert status(get("/api/v1/sessions/a/output?strip=yes", .FullAccess)) == 400
     assert status(get("/api/v1/sessions/a/screen?tail=%zz", .FullAccess)) == 400
     assert status(get("/nope", .FullAccess)) == 404
-    assert status(get("/api/v1/sessions/a/exec", .FullAccess)) == 404
+    assert status(get("/api/v1/sessions/a/other", .FullAccess)) == 404
+    assert status(get("/api/v1/sessions/a/exec", .FullAccess)) == 405
     assert status(get("/api/v1/sessions//screen", .FullAccess)) == 404
     assert status(get("/api/v1/sessions/%ff/screen", .FullAccess)) == 404
     assert status(get("/api/v1/sessions/a/input", .FullAccess)) == 405
@@ -210,4 +223,49 @@ test "constant time comparison" {
     assert !constant_time_eq("secret", "secreT")
     assert !constant_time_eq("secret", "secret!")
     assert !constant_time_eq("secret", "sec")
+}
+
+priv fn delete(target: str, mode: Mode) -> Step {
+    step(request("DELETE", target, GOOD, ""), mode)
+}
+
+test "open and close" {
+    let target = "/api/v1/sessions/local"
+    assert outcome(post(target, "{}", .FullAccess)) == "open - - 0 - false -"
+    let body = "{\"shell\":\"cmd\",\"command\":null,\"args\":[\"a\",\"b\"],\"cwd\":\"C:/x\",\"cols\":80,\"rows\":24,\"title\":\"t\",\"more\":1}"
+    assert outcome(post(target, body, .FullAccess)) == "open cmd - 2 C:/x true t"
+    for bad in ["{\"args\":null}", "{\"args\":[1]}", "{\"cols\":65536}", "{\"cols\":-1}", "{\"shell\":1}", "[]"] {
+        assert status(post(target, bad, .FullAccess)) == 422
+    }
+    assert status(step(request("POST", target, "${GOOD}Content-Length: 2\r\n", "{}"), .FullAccess)) == 415
+    assert status(get(target, .FullAccess)) == 405
+    assert outcome(delete("/api/v1/sessions/loc%2D1", .FullAccess)) == "close loc-1"
+    assert status(get("/api/v1/sessions/loc-1", .FullAccess)) == 405
+    assert status(delete("/api/v1/sessions/", .FullAccess)) == 404
+}
+
+test "exec and wait parsing" {
+    let exec = "/api/v1/sessions/a/exec"
+    assert outcome(post(exec, "{\"command\":\"ls\"}", .FullAccess)) == "exec a ls 30000 65536"
+    assert outcome(post(exec, "{\"command\":\"ls\",\"timeout_ms\":1,\"max_bytes\":0}", .FullAccess)) == "exec a ls 200 1"
+    assert outcome(post(exec, "{\"command\":\"ls\",\"timeout_ms\":999999,\"max_bytes\":99999999}", .FullAccess)) == "exec a ls 120000 4194304"
+    assert status(post(exec, "{}", .FullAccess)) == 422
+    assert status(post(exec, "{\"command\":\"ls\",\"timeout_ms\":\"1\"}", .FullAccess)) == 422
+    let wait = "/api/v1/sessions/a/wait"
+    assert outcome(post(wait, "{}", .FullAccess)) == "wait a - 0 15000 0"
+    assert outcome(post(wait, "{\"pattern\":\"$$ \",\"is_regex\":false,\"idle_ms\":5,\"timeout_ms\":1000,\"since_seq\":7}", .FullAccess)) == "wait a $$  5 1000 7"
+    let regex = post(wait, "{\"pattern\":\"a+\",\"is_regex\":true}", .FullAccess)
+    assert status(regex) == 400
+    assert message(post(wait, "{\"is_regex\":true}", .FullAccess)).contains("Regular expressions are not supported")
+    assert status(post(wait, "{\"is_regex\":null}", .FullAccess)) == 422
+}
+
+test "modes apply to the new routes" {
+    let body = "{\"command\":\"rm\"}"
+    assert status(post("/api/v1/sessions/local", "{}", .ReadOnly)) == 403
+    assert status(post("/api/v1/sessions/a/exec", body, .ReadOnly)) == 403
+    assert status(delete("/api/v1/sessions/a", .ReadOnly)) == 403
+    assert outcome(post("/api/v1/sessions/a/wait", "{}", .ReadOnly)) == "wait a - 0 15000 0"
+    assert status(post("/api/v1/sessions/a/wait", "{}", .Paused)) == 403
+    assert status(delete("/api/v1/sessions/a", .Paused)) == 403
 }
