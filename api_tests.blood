@@ -1,0 +1,213 @@
+namespace agent
+
+priv fn config() -> Config {
+    Config { token: .Some("s3cret-token"), version: "1.2.3", port: 7878, limits: Limits {} }
+}
+
+priv fn request(method: str, target: str, headers: str, body: str) -> str {
+    "$method $target HTTP/1.1\r\n$headers\r\n$body"
+}
+
+priv const GOOD: str = "Host: 127.0.0.1:7878\r\nAuthorization: Bearer s3cret-token\r\n"
+
+priv fn step(raw: str, mode: Mode) -> Step {
+    handle(std.bytes.of_str(raw).view_of(), config(), mode)
+}
+
+priv fn get(target: str, mode: Mode) -> Step {
+    step(request("GET", target, GOOD, ""), mode)
+}
+
+priv fn post(target: str, body: str, mode: Mode) -> Step {
+    let headers = "${GOOD}Content-Type: application/json\r\nContent-Length: ${body.len()}\r\n"
+    step(request("POST", target, headers, body), mode)
+}
+
+priv fn status(answer: Step) -> u16 {
+    match answer {
+        .Reply { response } => response.status,
+        _ => 0,
+    }
+}
+
+priv fn message(answer: Step) -> str {
+    match answer {
+        .Reply { response } => response.body.clone(),
+        _ => "",
+    }
+}
+
+/// A short description of the action, or the status of the reply.
+priv fn outcome(answer: Step) -> str {
+    match answer {
+        .Incomplete => "incomplete",
+        .Reply { response } => "reply ${response.status}",
+        .Act { action } => match action {
+            .Health => "health",
+            .ListSessions => "list",
+            .ReadScreen { id, tail } => "screen $id $tail",
+            .ReadOutput { id, since, max_bytes, strip } => "output $id $since $max_bytes $strip",
+            .SendInput { id, input } => "input $id $input",
+        },
+    }
+}
+
+test "routes the four operations" {
+    assert outcome(get("/api/v1/sessions", .FullAccess)) == "list"
+    assert outcome(get("/api/v1/sessions/loc-1/screen", .FullAccess)) == "screen loc-1 0"
+    assert outcome(get("/api/v1/sessions/loc-1/screen?tail=999999", .FullAccess)) == "screen loc-1 10000"
+    assert outcome(get("/api/v1/sessions/loc-1/output", .FullAccess)) == "output loc-1 0 65536 true"
+    assert outcome(get("/api/v1/sessions/loc%2D1/output?since=12&max_bytes=0&strip=false", .FullAccess)) == "output loc-1 12 1 false"
+    assert outcome(get("/api/v1/sessions/a/output?max_bytes=999999999&x=1", .FullAccess)) == "output a 0 4194304 true"
+    assert outcome(post("/api/v1/sessions/loc-1/input", "{\"text\":\"ls\\r\"}", .FullAccess)) == "input loc-1 ls\r"
+    assert outcome(post("/api/v1/sessions/loc-1/input", "{\"text\":\"x\",\"keys\":[\"Up\",\"Enter\"]}", .FullAccess)) == "input loc-1 \x1b[A\rx"
+    assert outcome(post("/api/v1/sessions/loc-1/input", "{\"keys\":[],\"text\":null}", .FullAccess)) == "input loc-1 "
+}
+
+test "bad queries, paths and methods" {
+    assert status(get("/api/v1/sessions/a/output?since=-1", .FullAccess)) == 400
+    assert status(get("/api/v1/sessions/a/output?since=99999999999999999999999", .FullAccess)) == 400
+    assert status(get("/api/v1/sessions/a/output?strip=yes", .FullAccess)) == 400
+    assert status(get("/api/v1/sessions/a/screen?tail=%zz", .FullAccess)) == 400
+    assert status(get("/nope", .FullAccess)) == 404
+    assert status(get("/api/v1/sessions/a/exec", .FullAccess)) == 404
+    assert status(get("/api/v1/sessions//screen", .FullAccess)) == 404
+    assert status(get("/api/v1/sessions/%ff/screen", .FullAccess)) == 404
+    assert status(get("/api/v1/sessions/a/input", .FullAccess)) == 405
+    assert status(post("/api/v1/sessions", "{}", .FullAccess)) == 405
+    assert status(post("/health", "{}", .FullAccess)) == 405
+}
+
+test "bad input bodies" {
+    let target = "/api/v1/sessions/a/input"
+    assert status(post(target, "{", .FullAccess)) == 400
+    assert status(post(target, "{}", .FullAccess)) == 400
+    assert message(post(target, "{}", .FullAccess)) == "{\"error\":\"Provide 'text' and/or 'keys'\"}"
+    assert status(post(target, "[1]", .FullAccess)) == 422
+    assert status(post(target, "{\"text\":1}", .FullAccess)) == 422
+    assert status(post(target, "{\"keys\":\"Enter\"}", .FullAccess)) == 422
+    assert status(post(target, "{\"keys\":[1]}", .FullAccess)) == 422
+    let untyped = "${GOOD}Content-Length: 12\r\n"
+    assert status(step(request("POST", target, untyped, "{\"text\":\"a\"}"), .FullAccess)) == 415
+    let form = "${GOOD}Content-Type: text/plain\r\nContent-Length: 12\r\n"
+    assert status(step(request("POST", target, form, "{\"text\":\"a\"}"), .FullAccess)) == 415
+}
+
+test "hostile JSON is refused" {
+    let deep = std.text.repeat("[", 100000)
+    assert status(post("/api/v1/sessions/a/input", deep, .FullAccess)) == 400
+}
+
+test "token is required and checked" {
+    let target = "/api/v1/sessions"
+    let host = "Host: localhost\r\n"
+    assert status(step(request("GET", target, host, ""), .FullAccess)) == 401
+    assert message(step(request("GET", target, host, ""), .FullAccess)).contains("\"code\":\"unauthorized\"")
+    for bad in ["Bearer wrong", "Bearer s3cret-tokeN", "Bearer s3cret-token2", "Bearer", "Basic s3cret-token", "s3cret-token"] {
+        assert status(step(request("GET", target, "${host}Authorization: $bad\r\n", ""), .FullAccess)) == 401
+    }
+    let twice = "${host}Authorization: Bearer s3cret-token\r\nAuthorization: Bearer s3cret-token\r\n"
+    assert status(step(request("GET", target, twice, ""), .FullAccess)) == 401
+    assert status(step(request("GET", "$target?token=s3cret-token", host, ""), .FullAccess)) == 401
+    let padded = "${host}authorization:    bEARER    s3cret-token   \r\n"
+    assert outcome(step(request("GET", target, padded, ""), .FullAccess)) == "list"
+    // Unknown paths do not say whether they exist.
+    assert status(step(request("GET", "/nope", host, ""), .FullAccess)) == 401
+    // Health is open, but still only to loopback callers.
+    assert outcome(step(request("GET", "/health", host, ""), .Paused)) == "health"
+}
+
+test "an empty token matches nothing and no token asks for none" {
+    let data = std.bytes.of_str(request("GET", "/api/v1/sessions", "Host: localhost\r\nAuthorization: Bearer x\r\n", ""))
+    let empty = Config { token: .Some(""), version: "1", port: 1, limits: Limits {} }
+    assert status(handle(data.view_of(), empty, .FullAccess)) == 401
+    let open = Config { token: .None, version: "1", port: 1, limits: Limits {} }
+    assert outcome(handle(data.view_of(), open, .FullAccess)) == "list"
+}
+
+test "browser and rebinding requests are refused" {
+    let auth = "Authorization: Bearer s3cret-token\r\n"
+    for host in ["evil.example", "127.0.0.1.evil.com", "localhost.evil.com", "127.0.0.1:x", "[::2]", "[::1]evil", "example.com:80", "0.0.0.0", ""] {
+        let answer = step(request("GET", "/api/v1/sessions", "${auth}Host: $host\r\n", ""), .FullAccess)
+        assert message(answer).contains("forbidden_host")
+    }
+    for host in ["127.0.0.1", "127.0.0.1:7878", "LocalHost:1", "[::1]", "[::1]:7878", "::1"] {
+        assert outcome(step(request("GET", "/api/v1/sessions", "${auth}Host: $host\r\n", ""), .FullAccess)) == "list"
+    }
+    assert status(step(request("GET", "/health", "", ""), .FullAccess)) == 403
+    assert status(step(request("GET", "/health", "Host: localhost\r\nHost: localhost\r\n", ""), .FullAccess)) == 403
+    let origin = "${GOOD}Origin: http://127.0.0.1:7878\r\n"
+    assert message(step(request("GET", "/health", origin, ""), .FullAccess)).contains("forbidden_origin")
+    assert status(step(request("GET", "/api/v1/sessions", "${GOOD}ORIGIN: null\r\n", ""), .FullAccess)) == 403
+}
+
+test "read only blocks writing and paused blocks everything but health" {
+    let input = "/api/v1/sessions/a/input"
+    assert outcome(get("/api/v1/sessions", .ReadOnly)) == "list"
+    assert outcome(get("/api/v1/sessions/a/screen", .ReadOnly)) == "screen a 0"
+    assert outcome(get("/api/v1/sessions/a/output", .ReadOnly)) == "output a 0 65536 true"
+    let blocked = post(input, "{\"text\":\"rm\"}", .ReadOnly)
+    assert status(blocked) == 403
+    assert message(post(input, "{\"text\":\"rm\"}", .ReadOnly)) == "{\"error\":\"AI permission mode is set to Read Only (write/exec blocked)\"}"
+    for target in ["/api/v1/sessions", "/api/v1/sessions/a/screen", "/api/v1/sessions/a/output"] {
+        assert message(get(target, .Paused)) == "{\"error\":\"AI agent access is Paused by the user\"}"
+    }
+    assert status(post(input, "{\"text\":\"rm\"}", .Paused)) == 403
+    assert outcome(get("/health", .Paused)) == "health"
+}
+
+test "partial reads stay incomplete until the whole request arrived" {
+    let body = "{\"text\":\"a\"}"
+    let raw = request("POST", "/api/v1/sessions/a/input", "${GOOD}Content-Type: application/json\r\nContent-Length: ${body.len()}\r\n", body)
+    let data = std.bytes.of_str(raw)
+    for n in 0..data.len() {
+        assert outcome(handle(data.view_of()[0..n], config(), .FullAccess)) == "incomplete"
+    }
+    assert outcome(handle(data.view_of(), config(), .FullAccess)) == "input a a"
+}
+
+test "refusals by header do not wait for the body" {
+    let headers = "Host: localhost\r\nContent-Length: 1000\r\n"
+    assert status(step(request("POST", "/api/v1/sessions/a/input", headers, ""), .FullAccess)) == 401
+}
+
+test "size limits" {
+    let small = Config { token: .None, version: "1", port: 1, limits: Limits { max_head_bytes: 64, max_body_bytes: 8 } }
+    let long = std.bytes.of_str("GET /health HTTP/1.1\r\nHost: localhost\r\nX: ${std.text.repeat("a", 100)}\r\n\r\n")
+    assert status(handle(long.view_of(), small, .FullAccess)) == 431
+    // Without the blank line in sight, too.
+    let endless = std.bytes.of_str("GET /health HTTP/1.1\r\nX: ${std.text.repeat("a", 100)}")
+    assert status(handle(endless.view_of(), small, .FullAccess)) == 431
+    let big = std.bytes.of_str("POST /x HTTP/1.1\r\nHost: localhost\r\nContent-Length: 9\r\n\r\n")
+    assert status(handle(big.view_of(), small, .FullAccess)) == 413
+    for huge in ["4194305", "99999999999999999999999999"] {
+        let answer = step(request("POST", "/x", "${GOOD}Content-Length: $huge\r\n", ""), .FullAccess)
+        assert status(answer) == 413
+    }
+}
+
+test "malformed requests" {
+    for line in ["GET /health", "GET  /health HTTP/1.1", "GET health HTTP/1.1", "GET http://127.0.0.1/health HTTP/1.1", "G(T /health HTTP/1.1", " /health HTTP/1.1"] {
+        assert status(step("$line\r\n$GOOD\r\n", .FullAccess)) == 400
+    }
+    assert status(step("GET /health HTTP/2.0\r\n$GOOD\r\n", .FullAccess)) == 505
+    for header in ["NoColon", "Bad : x", " folded: x", "X: a\nOrigin: y", "X: a\rb", "Content-Length: -1", "Content-Length: +1", "Content-Length: 1, 1"] {
+        assert status(step(request("GET", "/health", "$GOOD$header\r\n", ""), .FullAccess)) == 400
+    }
+    assert status(step(request("GET", "/health", "${GOOD}Content-Length: 0\r\nContent-Length: 0\r\n", ""), .FullAccess)) == 400
+    assert status(step(request("POST", "/health", "${GOOD}Transfer-Encoding: chunked\r\n", ""), .FullAccess)) == 501
+}
+
+test "replies are framed and closed" {
+    let out = encode_response(error_response(404, "né"))
+    let text: str = std.text.from_utf8_lossy(out.view_of())
+    assert text == "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: 15\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{\"error\":\"né\"}"
+}
+
+test "constant time comparison" {
+    assert constant_time_eq("secret", "secret")
+    assert constant_time_eq("", "")
+    assert !constant_time_eq("secret", "secreT")
+    assert !constant_time_eq("secret", "secret!")
+    assert !constant_time_eq("secret", "sec")
+}

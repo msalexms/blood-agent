@@ -1,0 +1,6 @@
+/// Local agent API: let AI tools list an app's terminals, read them and type into them over
+/// loopback HTTP, with a bearer token and permission modes.
+Package {
+    name: "agent"
+    src: "."
+}

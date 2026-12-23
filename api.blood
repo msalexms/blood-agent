@@ -1,0 +1,302 @@
+/// The agent API: who may call, what each mode allows and which operation a request asks for.
+/// Everything here is a pure function of the request bytes and the state passed in: the host
+/// performs the [[Action]] and builds the reply with the matching `*_response` function.
+namespace agent
+
+/// Bytes of output returned when the caller does not say.
+pub const DEFAULT_MAX_BYTES: u64 = 65536
+/// Largest output a caller can ask for.
+pub const MAX_OUTPUT_BYTES: u64 = 4194304
+/// Most scrollback lines a caller can ask for above the screen.
+pub const MAX_TAIL_SCROLLBACK: u64 = 10000
+
+/// What the user currently lets agents do.
+@derive(std.Eq, std.Show, Copy)
+pub enum Mode {
+    FullAccess,
+    /// Listing and reading only.
+    ReadOnly,
+    /// Nothing but the health check.
+    Paused,
+}
+
+/// The name of `mode` on the wire.
+pub fn mode_name(mode: Mode) -> str {
+    match mode {
+        .FullAccess => "full_access",
+        .ReadOnly => "read_only",
+        .Paused => "paused",
+    }
+}
+
+pub struct Config {
+    /// The bearer token every request but `GET /health` must carry; `.None` asks for none.
+    pub token: Option<str>,
+    /// The app's version, as `/health` reports it.
+    pub version: str,
+    /// The port the API is listening on, as `/health` reports it.
+    pub port: u16,
+    pub limits: Limits,
+}
+
+/// What the host has to do before the request can be answered.
+pub enum Action {
+    /// Answer with [[health_response]].
+    Health,
+    /// Answer with [[sessions_response]].
+    ListSessions,
+    /// Answer with [[screen_response]] or [[session_not_found]].
+    ReadScreen { id: str, tail: u64 },
+    /// Return at most `max_bytes` of output from offset `since`, through [[strip_ansi]] when
+    /// `strip` is set. Answer with [[output_response]] or [[session_not_found]].
+    ReadOutput { id: str, since: u64, max_bytes: u64, strip: bool },
+    /// Write `input` to the terminal (named keys already encoded). Answer with
+    /// [[input_response]] or [[session_not_found]].
+    SendInput { id: str, input: str },
+}
+
+pub enum Step {
+    /// Read more and call [[handle]] again with everything received so far.
+    Incomplete,
+    /// Send this and close the connection.
+    Reply { response: Response },
+    Act { action: Action },
+}
+
+/// Compares in time that depends on the lengths only, so a wrong token does not reveal how much
+/// of it was right.
+pub fn constant_time_eq(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let difference: u8 = 0
+    for i in 0..a.len() {
+        difference = difference | (a.byte(i) ^ b.byte(i))
+    }
+    difference == 0
+}
+
+/// Whether a `Host` header names this machine's loopback interface, with or without a port.
+pub fn host_is_loopback(host: str) -> bool {
+    let name = lowercase(host.trim())
+    if name == "::1" {
+        return true
+    }
+    if name.starts_with("[") {
+        if !name.starts_with("[::1]") {
+            return false
+        }
+        let rest: str = name[5..name.len()].clone()
+        return rest.is_empty() || (rest.starts_with(":") && digits(rest[1..rest.len()].clone()))
+    }
+    let parts = name.split(":")
+    if parts.len() == 2 && !digits(parts[1]) {
+        return false
+    }
+    parts.len() <= 2 && (parts[0] == "127.0.0.1" || parts[0] == "localhost")
+}
+
+priv fn bearer_matches(head: Head, expected: str) -> bool {
+    let values = header_values(head, "authorization")
+    if values.len() != 1 {
+        return false
+    }
+    let value: str = values[0].clone()
+    let space: u64 = try { value.find(" ")? } catch { NotFound => return false }
+    if lowercase(value[0..space].clone()) != "bearer" {
+        return false
+    }
+    let token: str = value[space + 1..value.len()].clone().trim().clone()
+    !expected.is_empty() && constant_time_eq(token, expected)
+}
+
+/// The checks every request passes before anything else looks at it.
+priv fn guard(head: Head, config: Config) -> Option<Response> {
+    let hosts = header_values(head, "host")
+    if hosts.len() != 1 || !host_is_loopback(hosts[0]) {
+        return .Some(coded_response(403, "Forbidden: invalid Host header", "forbidden_host"))
+    }
+    if header_values(head, "origin").len() != 0 {
+        return .Some(coded_response(403, "Forbidden: cross-origin browser requests are not allowed", "forbidden_origin"))
+    }
+    if head.method == "GET" && head.path == "/health" {
+        return .None
+    }
+    if config.token is .Some(expected) && !bearer_matches(head, expected) {
+        return .Some(coded_response(401, "Unauthorized: missing or invalid agent token", "unauthorized"))
+    }
+    .None
+}
+
+priv fn permit(mode: Mode, writes: bool) -> Option<Response> {
+    match mode {
+        .FullAccess => .None,
+        .ReadOnly => if writes {
+            .Some(error_response(403, "AI permission mode is set to Read Only (write/exec blocked)"))
+        } else {
+            .None
+        },
+        .Paused => .Some(error_response(403, "AI agent access is Paused by the user")),
+    }
+}
+
+/// The percent-decoded value of the first `key=` in `query`, or `fallback` when it is absent.
+/// `.None` when it cannot be decoded.
+priv fn query_value(query: str, key: str, fallback: str) -> Option<str> {
+    for pair in query.split("&") {
+        let prefix = "$key="
+        if pair.starts_with(prefix) {
+            return percent_decode(pair[prefix.len()..pair.len()].clone(), true)
+        }
+    }
+    .Some(fallback.clone())
+}
+
+priv fn query_number(query: str, key: str, fallback: u64) -> Option<u64> {
+    let .Some(text) = query_value(query, key, "$fallback") else { return .None }
+    if !digits(text) {
+        return .None
+    }
+    let number: u64 = try { std.text.parse_u64(text)? } catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow { .. } => return .None,
+    }
+    .Some(number)
+}
+
+priv fn bad_query() -> Step {
+    .Reply { response: error_response(400, "Invalid query string") }
+}
+
+priv fn reply(move response: Response) -> Step {
+    .Reply { response: move response }
+}
+
+priv fn act(move action: Action) -> Step {
+    .Act { action: move action }
+}
+
+priv fn method_not_allowed() -> Step {
+    reply(error_response(405, "Method not allowed"))
+}
+
+priv fn not_found() -> Step {
+    reply(error_response(404, "Not found"))
+}
+
+/// The input a request body asks to send: its `keys`, encoded, then its `text`.
+priv fn input_step(head: Head, body: [u8], id: str) -> Step {
+    let types = header_values(head, "content-type")
+    if types.len() != 1 || lowercase(types[0].split(";")[0].trim()) != "application/json" {
+        return reply(error_response(415, "Expected Content-Type: application/json"))
+    }
+    let text: str = try { std.text.from_utf8_slice(body)? } catch {
+        std.Malformed { .. } => return reply(error_response(400, "Request body is not UTF-8"))
+    }
+    let parsed: Option<std.json.Value> = try { .Some(std.json.Value.parse(text)?) } catch { std.json.Bad { .. } => .None }
+    let .Some(value) = move parsed else { return reply(error_response(400, "Request body is not valid JSON")) }
+    let wrong = "Expected an object with a string 'text' and/or a string array 'keys'"
+    if !(value is .Object { .. }) {
+        return reply(error_response(422, wrong))
+    }
+    let given: bool = false
+    let input: str = ""
+    if value.get_view("keys") is .Some(keys) {
+        match keys {
+            .Null => {},
+            .List { items } => {
+                let names: Vec<str> = []
+                for item in items.view_of() {
+                    let .Some(name) = item.as_str() else { return reply(error_response(422, wrong)) }
+                    names.push(name.clone())
+                }
+                input.push(encode_keys(names.view_of()))
+                given = true
+            },
+            _ => return reply(error_response(422, wrong)),
+        }
+    }
+    if value.get_view("text") is .Some(typed) {
+        match typed {
+            .Null => {},
+            .Str { value: typed_text } => {
+                input.push(typed_text)
+                given = true
+            },
+            _ => return reply(error_response(422, wrong)),
+        }
+    }
+    if !given {
+        return reply(error_response(400, "Provide 'text' and/or 'keys'"))
+    }
+    act(.SendInput { id: id.clone(), input: move input })
+}
+
+priv fn session_step(head: Head, body: [u8], mode: Mode, id: str, leaf: str) -> Step {
+    let writes = leaf == "input"
+    let wanted = if writes { "POST" } else { "GET" }
+    if head.method != wanted {
+        return method_not_allowed()
+    }
+    if permit(mode, writes) is .Some(denied) {
+        return reply(denied.clone())
+    }
+    if writes {
+        return input_step(head, body, id)
+    }
+    if leaf == "screen" {
+        let .Some(tail) = query_number(head.query, "tail", 0) else { return bad_query() }
+        return act(.ReadScreen { id: id.clone(), tail: std.num.min(tail, MAX_TAIL_SCROLLBACK) })
+    }
+    let .Some(since) = query_number(head.query, "since", 0) else { return bad_query() }
+    let .Some(wanted_bytes) = query_number(head.query, "max_bytes", DEFAULT_MAX_BYTES) else { return bad_query() }
+    let .Some(strip) = query_value(head.query, "strip", "true") else { return bad_query() }
+    if strip != "true" && strip != "false" {
+        return bad_query()
+    }
+    let max_bytes = std.num.clamp(wanted_bytes, 1, MAX_OUTPUT_BYTES)
+    act(.ReadOutput { id: id.clone(), since, max_bytes, strip: strip == "true" })
+}
+
+priv fn route(head: Head, body: [u8], mode: Mode) -> Step {
+    if head.path == "/health" {
+        return if head.method == "GET" { act(.Health) } else { method_not_allowed() }
+    }
+    if head.path == "/api/v1/sessions" {
+        if head.method != "GET" {
+            return method_not_allowed()
+        }
+        if permit(mode, false) is .Some(denied) {
+            return reply(denied.clone())
+        }
+        return act(.ListSessions)
+    }
+    let parts = head.path.split("/")
+    if parts.len() != 6 || parts[1] != "api" || parts[2] != "v1" || parts[3] != "sessions" || parts[4].is_empty() {
+        return not_found()
+    }
+    let leaf: str = parts[5].clone()
+    if leaf != "screen" && leaf != "output" && leaf != "input" {
+        return not_found()
+    }
+    let .Some(id) = percent_decode(parts[4], false) else { return not_found() }
+    session_step(head, body, mode, id, leaf)
+}
+
+/// Decides what to do with `data`, everything received on a connection so far. Refusals that
+/// need only the headers (wrong host, origin or token, oversize) come before the body arrives.
+pub fn handle(data: [u8], config: Config, mode: Mode) -> Step {
+    match parse_head(data, config.limits) {
+        .Incomplete => .Incomplete,
+        .Refused { response } => reply(response.clone()),
+        .Complete { head } => {
+            if guard(head, config) is .Some(refusal) {
+                return reply(refusal.clone())
+            }
+            if data.len() - head.size < head.body_len {
+                return .Incomplete
+            }
+            route(head, data[head.size..head.size + head.body_len], mode)
+        },
+    }
+}

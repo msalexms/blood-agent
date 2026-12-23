@@ -1,0 +1,134 @@
+namespace agent
+
+priv fn server_config(port: u16) -> Config {
+    Config { token: .Some("tok"), version: "1", port, limits: Limits {} }
+}
+
+priv fn connect(port: u16) -> std.os.Fd from {} needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+}
+
+/// Polls until the server hands over a request, or gives up after about two seconds.
+priv fn next_request(mut server: Server, config: Config, mode: Mode) -> Vec<Pending> needs { std.sys.Net, std.sys.Clock } {
+    for _ in 0..2000 {
+        let pending = server.poll(config, mode)
+        if !pending.is_empty() {
+            return pending
+        }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    []
+}
+
+/// Polls the server while reading `client` until it closes.
+priv fn read_reply(mut server: Server, config: Config, client: std.os.Fd) -> str needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    std.sys.Net.set_nonblocking(client, true)?
+    let data = std.bytes.Bytes.new()
+    for _ in 0..2000 {
+        let _ = server.poll(config, .FullAccess)
+        let got: i64 = try { std.sys.Net.recv(client, mut data)?.to_i64() } catch {
+            std.sys.IoError { kind, path } => {
+                if !(kind is .WouldBlock) {
+                    fail std.sys.IoError { kind, path }
+                }
+                -1
+            }
+        }
+        if got == 0 {
+            break
+        }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    std.text.from_utf8_lossy(data.view_of())
+}
+
+priv fn drive(mut server: Server) -> Vec<str> needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let port = server.port()
+    let settings = server_config(port)
+    let seen: Vec<str> = []
+
+    // A request that arrives in two pieces.
+    let client = connect(port)?
+    defer std.sys.Net.close_quiet(move client)
+    std.sys.Net.send(client, std.bytes.of_str("GET /api/v1/sessions HTTP/1.1\r\nHost: 127.0.0.1:$port\r\n").view_of())?
+    let early = server.poll(settings, .FullAccess)
+    seen.push("early ${early.len()}")
+    std.sys.Net.send(client, std.bytes.of_str("Authorization: Bearer tok\r\n\r\n").view_of())?
+    let pending = next_request(mut server, settings, .FullAccess)
+    seen.push("pending ${pending.len()}")
+    for request in pending {
+        if request.action is .ListSessions {
+            let none: Vec<Session> = []
+            server.reply(request.conn, sessions_response(none.view_of()))
+            // A second answer is ignored.
+            server.reply(request.conn, error_response(500, "twice"))
+        }
+    }
+    seen.push(read_reply(mut server, settings, client)?)
+
+    // Refused requests never reach the host, even with a body still unread.
+    let intruder = connect(port)?
+    defer std.sys.Net.close_quiet(move intruder)
+    std.sys.Net.send(intruder, std.bytes.of_str("POST /api/v1/sessions/a/input HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 5000000\r\n\r\nxxxx").view_of())?
+    seen.push(read_reply(mut server, settings, intruder)?)
+
+    let stranger = connect(port)?
+    defer std.sys.Net.close_quiet(move stranger)
+    std.sys.Net.send(stranger, std.bytes.of_str("GET /api/v1/sessions HTTP/1.1\r\nHost: localhost\r\n\r\n").view_of())?
+    seen.push(read_reply(mut server, settings, stranger)?)
+
+    // A client that stalls is cut off without a reply.
+    let hasty = Config { token: .None, version: "1", port, limits: Limits { io_timeout_ms: 20 } }
+    let slow = connect(port)?
+    defer std.sys.Net.close_quiet(move slow)
+    std.sys.Net.send(slow, std.bytes.of_str("GET /he").view_of())?
+    let _ = server.poll(hasty, .FullAccess)
+    std.sys.Clock.sleep(std.time.millis(40))
+    let _ = server.poll(hasty, .FullAccess)
+    let received = std.bytes.Bytes.new()
+    let _ = std.sys.Net.recv(slow, mut received) catch { std.sys.IoError { .. } => 0 }
+    seen.push("stalled ${received.len()} bytes")
+
+    // A client that leaves early is dropped.
+    let quitter = connect(port)?
+    let partial = try std.sys.Net.send(quitter, std.bytes.of_str("GET /he").view_of())
+    std.sys.Net.close(move quitter)?
+    partial?
+    for _ in 0..5 {
+        let left = server.poll(settings, .FullAccess)
+        seen.push("left ${left.len()}")
+    }
+
+    // The preferred port is taken: a free one is picked.
+    let second = Server.open(port)?
+    seen.push("moved ${second.port() != port && second.port() != 0}")
+    second.close()
+    seen
+}
+
+priv fn round_trip() -> Vec<str> needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let server = Server.open(0)?
+    let result: Result<Vec<str>, std.sys.IoError> = try { .Ok(drive(mut server)?) } catch { e => .Err(e) }
+    server.close()
+    match move result {
+        .Ok(seen) => seen,
+        .Err(std.sys.IoError { kind, path }) => fail std.sys.IoError { kind, path },
+    }
+}
+
+test "a real loopback round trip" {
+    let seen: Vec<str> = []
+    let failed = false
+    provide { std.sys.Net.Live, std.sys.Clock.Live } {
+        try { seen = round_trip()? } catch { std.sys.IoError { .. } => failed = true }
+    }
+    assert !failed
+    assert seen[0] == "early 0"
+    assert seen[1] == "pending 1"
+    assert seen[2].starts_with("HTTP/1.1 200 OK\r\n")
+    assert seen[2].ends_with("\r\n\r\n[]")
+    assert seen[3].starts_with("HTTP/1.1 413 Content Too Large\r\n")
+    assert seen[4].starts_with("HTTP/1.1 401 Unauthorized\r\n")
+    assert seen[5] == "stalled 0 bytes"
+    assert seen[seen.len() - 1] == "moved true"
+}

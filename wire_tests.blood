@@ -1,0 +1,66 @@
+namespace agent
+
+priv fn parsed(response: Response) -> std.json.Value {
+    let value: Option<std.json.Value> = try { .Some(std.json.Value.parse(response.body)?) } catch { std.json.Bad { .. } => .None }
+    value ?? .Null
+}
+
+priv fn local_session() -> Session {
+    Session {
+        id: "loc-1", title: "a \"b\"", kind: .Local { shell: .PowerShell, command: "powershell.exe", cwd: .None },
+        shell_type: .PowerShell, status: .Connected, cols: 80, rows: 24, output_seq: 7,
+        has_sftp: false, ai_active_recently: true, created_at: "2026-01-02T03:04:05Z",
+    }
+}
+
+test "session list has the wire shape" {
+    let ssh = Session {
+        id: "ssh-1", title: "s", kind: .Ssh { host: "h", port: 22, username: "u", saved_id: .Some("p") },
+        shell_type: .PosixSsh, status: .Exited { code: .Some(-1) }, cols: 1, rows: 1, output_seq: 0,
+        has_sftp: true, ai_active_recently: false, created_at: "t",
+    }
+    let both: Vec<Session> = [local_session(), move ssh]
+    let response = sessions_response(both.view_of())
+    assert response.status == 200
+    assert response.body == "[{\"id\":\"loc-1\",\"title\":\"a \\\"b\\\"\",\"kind\":{\"type\":\"local\",\"shell\":\"power_shell\",\"command\":\"powershell.exe\",\"cwd\":null},\"shell_type\":\"power_shell\",\"status\":{\"state\":\"connected\"},\"cols\":80,\"rows\":24,\"output_seq\":7,\"has_sftp\":false,\"ai_active_recently\":true,\"created_at\":\"2026-01-02T03:04:05Z\"},{\"id\":\"ssh-1\",\"title\":\"s\",\"kind\":{\"type\":\"ssh\",\"host\":\"h\",\"port\":22,\"username\":\"u\",\"saved_id\":\"p\"},\"shell_type\":\"posix_ssh\",\"status\":{\"state\":\"exited\",\"detail\":-1},\"cols\":1,\"rows\":1,\"output_seq\":0,\"has_sftp\":true,\"ai_active_recently\":false,\"created_at\":\"t\"}]"
+    let none: Vec<Session> = []
+    assert sessions_response(none.view_of()).body == "[]"
+}
+
+test "screen, output, input, health and errors" {
+    let screen = Screen {
+        title: "t", cols: 80, rows: 24, display_offset: 0, alt_screen: false,
+        cursor_col: 2, cursor_row: 1, lines: ["a", "b"], scrollback_tail: .None,
+    }
+    assert screen_response(screen).body == "{\"title\":\"t\",\"cols\":80,\"rows\":24,\"display_offset\":0,\"alt_screen\":false,\"cursor\":{\"col\":2,\"row\":1},\"lines\":[\"a\",\"b\"]}"
+    let output = Output { from_seq: 1, next_seq: 4, dropped: true, truncated: false, text: "ok\n", raw_len: 3 }
+    assert output_response(output).body == "{\"from_seq\":1,\"next_seq\":4,\"dropped\":true,\"truncated\":false,\"text\":\"ok\\n\",\"raw_len\":3}"
+    assert input_response("loc-1").body == "{\"ok\":true,\"session_id\":\"loc-1\"}"
+    let config = Config { token: .Some("t"), version: "1.0", port: 9, limits: Limits {} }
+    assert health_response(config, .ReadOnly, 2).body == "{\"ok\":true,\"version\":\"1.0\",\"port\":9,\"sessions_count\":2,\"permission_mode\":\"read_only\"}"
+    assert runtime_json(config, 5, "now") == "{\"pid\":5,\"port\":9,\"token\":\"t\",\"started_at\":\"now\",\"version\":\"1.0\"}"
+    assert session_not_found("x").status == 404
+    assert session_not_found("x").body == "{\"error\":\"Session 'x' not found\"}"
+    assert parsed(session_not_found("a\"\n\x01")) is .Object { .. }
+}
+
+test "named keys" {
+    let named: Vec<str> = ["Enter", " up ", "Ctrl+C", "c-d", "Ctrl+[", "F12", "Shift+Tab"]
+    let typed: Vec<str> = ["Alt+x", "M-X", "Hi", "ctrl+", "ctrl+1"]
+    assert encode_keys(named.view_of()) == "\r\x1b[A\x03\x04\x1b\x1b[24~\x1b[Z"
+    assert encode_keys(typed.view_of()) == "\x1bx\x1bXHi"
+}
+
+priv fn plain(raw: str) -> str {
+    strip_ansi(std.bytes.of_str(raw).view_of())
+}
+
+test "strips escape sequences like ams-term" {
+    assert plain("\x1b]0;PowerShell\x07\x1b[32;1mhello\x1b[0m \x1b[2Kworld\r\nline2\x1b[?2004l") == "hello world\nline2"
+    assert plain("café\x1b[31m!\x1b[0m\nábcd\x08e") == "café!\nábce"
+    assert plain("\x1b]133;A\x1b\\\x1bPtmux;\x1b\\\x1b[1mPS>\x1b[0m ls") == "PS> ls"
+    assert plain("hello\r\x08world") == "helloworld"
+    assert plain("x\n\x08y") == "x\ny"
+    assert plain("é\x08z\x1b(B\x1b=!\x1b") == "z!"
+    assert plain("\x1b[") == ""
+}

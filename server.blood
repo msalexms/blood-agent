@@ -1,0 +1,212 @@
+/// A non-blocking server on 127.0.0.1 that a single-threaded host polls from its own loop. It
+/// never waits: each [[Server.poll]] takes what the sockets have ready and returns.
+namespace agent
+
+/// Connections served at once; others wait in the listen backlog.
+pub const MAX_CONNECTIONS: u64 = 16
+
+/// A request waiting for the host: perform `action`, then call [[Server.reply]] with `conn`.
+pub struct Pending {
+    pub conn: u64,
+    pub action: Action,
+}
+
+@derive(std.Eq, Copy)
+priv enum Phase {
+    Free,
+    Reading,
+    /// The host has the request.
+    Waiting,
+    Writing,
+    /// The reply is out; discard what the client still sends, so closing does not reset it.
+    Draining,
+}
+
+priv struct Slot {
+    priv phase: Phase,
+    priv id: u64,
+    priv input: std.bytes.Bytes,
+    priv output: std.bytes.Bytes,
+    priv sent: u64,
+    priv deadline: u64,
+}
+
+pub linear struct Server {
+    priv listener: std.os.Fd,
+    priv fds: Vec<Option<std.os.Fd>>,
+    priv slots: Vec<Slot>,
+    priv bound: u16,
+    priv next_id: u64,
+    /// `limits.io_timeout_ms` of the last poll, in nanoseconds.
+    priv timeout: u64,
+}
+
+priv fn empty_slot() -> Slot {
+    Slot { phase: .Free, id: 0, input: std.bytes.Bytes.new(), output: std.bytes.Bytes.new(), sent: 0, deadline: 0 }
+}
+
+priv fn listen_on(port: u16) -> std.os.Fd from {} needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions {})?
+}
+
+/// Listens on 127.0.0.1 at `preferred_port`, or at a free port when that one is taken (and when
+/// it is 0). There is no way to listen on another interface.
+pub fn Server.open(preferred_port: u16) -> Server needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener: std.os.Fd = try { listen_on(preferred_port)? } catch {
+        std.sys.IoError { .. } => listen_on(0)?
+    }
+    let port: u16 = 0
+    try {
+        std.sys.Net.set_nonblocking(listener, true)?
+        port = std.sys.Net.local_port(listener)?
+    } catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.Net.close_quiet(move listener)
+            fail std.sys.IoError { kind, path }
+        }
+    }
+    let fds = Vec.new_linear<Option<std.os.Fd>>()
+    let slots: Vec<Slot> = []
+    for _ in 0..MAX_CONNECTIONS {
+        fds.push_linear(.None)
+        slots.push(empty_slot())
+    }
+    Server { listener: move listener, fds: move fds, slots: move slots, bound: port, next_id: 1, timeout: 0 }
+}
+
+pub fn Server.port(server: Server) -> u16 {
+    server.bound
+}
+
+priv fn Server.drop_slot(mut server: Server, i: u64) needs { std.sys.Net } {
+    let taken = std.mem.replace<Option<std.os.Fd>>(mut server.fds[i], .None)
+    if move taken is .Some(fd) {
+        std.sys.Net.close_quiet(move fd)
+    }
+    server.slots[i] = empty_slot()
+}
+
+priv fn Server.accept_waiting(mut server: Server, now: u64) needs { std.sys.Net } {
+    for i in 0..server.slots.len() {
+        if server.slots[i].phase != .Free {
+            continue
+        }
+        let accepted: Option<std.os.Fd> = try { .Some(std.sys.Net.accept_nonblocking(server.listener)?) } catch {
+            std.sys.IoError { .. } => .None
+        }
+        let .Some(fd) = move accepted else { return }
+        let previous = std.mem.replace<Option<std.os.Fd>>(mut server.fds[i], .Some(move fd))
+        if move previous is .Some(old) {
+            std.sys.Net.close_quiet(move old)
+        }
+        server.slots[i] = empty_slot()
+        server.slots[i].phase = .Reading
+        server.slots[i].id = server.next_id
+        server.slots[i].deadline = now + server.timeout
+        server.next_id += 1
+    }
+}
+
+priv fn Server.start_reply(mut server: Server, i: u64, response: Response, now: u64) {
+    server.slots[i].output = encode_response(response)
+    server.slots[i].input.clear()
+    server.slots[i].sent = 0
+    server.slots[i].phase = .Writing
+    server.slots[i].deadline = now + server.timeout
+}
+
+/// Reads what is ready into the slot. `false` when the client has gone.
+priv fn Server.receive(mut server: Server, i: u64) -> bool needs { std.sys.Net } {
+    let .Some(fd) = server.fds[i] else { return false }
+    try {
+        std.sys.Net.recv_upto(fd, mut server.slots[i].input, 65536)? > 0
+    } catch {
+        std.sys.IoError { kind, .. } => kind is .WouldBlock
+    }
+}
+
+/// Writes what the socket will take. `false` when the client has gone.
+priv fn Server.flush(mut server: Server, i: u64) -> bool needs { std.sys.Net } {
+    let .Some(fd) = server.fds[i] else { return false }
+    try {
+        let sent = std.sys.Net.send_from(fd, server.slots[i].output, server.slots[i].sent)?
+        server.slots[i].sent += sent
+        if server.slots[i].sent == server.slots[i].output.len() {
+            std.sys.Net.shutdown_write(fd)?
+            server.slots[i].phase = .Draining
+        }
+        true
+    } catch {
+        std.sys.IoError { kind, .. } => kind is .WouldBlock
+    }
+}
+
+/// Accepts, reads and writes what is ready without blocking, and returns the requests the host
+/// must act on. Refused requests are answered here and never reach the host.
+pub fn Server.poll(mut server: Server, config: Config, mode: Mode) -> Vec<Pending> needs { std.sys.Net, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    server.timeout = std.num.min(config.limits.io_timeout_ms, 86400000) * 1000000
+    server.accept_waiting(now)
+    let pending: Vec<Pending> = []
+    for i in 0..server.slots.len() {
+        let phase = server.slots[i].phase
+        if phase == .Free || phase == .Waiting {
+            continue
+        }
+        if now >= server.slots[i].deadline {
+            server.drop_slot(i)
+            continue
+        }
+        if phase == .Reading {
+            if !server.receive(i) {
+                server.drop_slot(i)
+                continue
+            }
+            match handle(server.slots[i].input.view_of(), config, mode) {
+                .Incomplete => {},
+                .Reply { response } => server.start_reply(i, response, now),
+                .Act { action } => {
+                    server.slots[i].phase = .Waiting
+                    server.slots[i].input.clear()
+                    pending.push(Pending { conn: server.slots[i].id, action: action.clone() })
+                },
+            }
+        }
+        if server.slots[i].phase == .Writing && !server.flush(i) {
+            server.drop_slot(i)
+            continue
+        }
+        if server.slots[i].phase == .Draining {
+            server.slots[i].input.clear()
+            if !server.receive(i) {
+                server.drop_slot(i)
+            }
+        }
+    }
+    pending
+}
+
+/// Answers the [[Pending]] request `conn`; the next [[Server.poll]] calls finish sending it. A
+/// request already answered or gone is ignored.
+pub fn Server.reply(mut server: Server, conn: u64, response: Response) needs { std.sys.Net, std.sys.Clock } {
+    for i in 0..server.slots.len() {
+        if server.slots[i].phase == .Waiting && server.slots[i].id == conn {
+            server.start_reply(i, response, std.sys.Clock.now())
+            if !server.flush(i) {
+                server.drop_slot(i)
+            }
+            return
+        }
+    }
+}
+
+/// Closes every connection and the listener.
+pub fn Server.close(move server: Server) needs { std.sys.Net } {
+    let Server { listener, fds, slots: _, bound: _, next_id: _, timeout: _ } = move server
+    std.sys.Net.close_quiet(move listener)
+    fds.drain_with({ move slot =>
+        if move slot is .Some(fd) {
+            std.sys.Net.close_quiet(move fd)
+        }
+    })
+}

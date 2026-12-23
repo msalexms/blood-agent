@@ -1,0 +1,278 @@
+/// Just enough HTTP/1.1 for a loopback API: one request per connection, bodies framed by
+/// `Content-Length`, hard size limits, no I/O.
+namespace agent
+
+@derive(Copy)
+pub struct Limits {
+    /// Largest request line plus headers.
+    pub max_head_bytes: u64 = 16384,
+    /// Largest declared body.
+    pub max_body_bytes: u64 = 4194304,
+    /// How long [[Server]] gives a client to send its request, and again to take the reply.
+    pub io_timeout_ms: u64 = 10000,
+}
+
+pub struct Header {
+    /// Lowercased.
+    pub name: str,
+    pub value: str,
+}
+
+/// The request line and headers.
+pub struct Head {
+    pub method: str,
+    /// The target up to `?`, still percent-encoded.
+    pub path: str,
+    /// The target after `?`, or empty.
+    pub query: str,
+    pub headers: Vec<Header>,
+    /// Bytes taken by the head, blank line included: where the body starts.
+    pub size: u64,
+    /// The declared `Content-Length`, or 0.
+    pub body_len: u64,
+}
+
+pub enum HeadParse {
+    /// Read more and try again.
+    Incomplete,
+    Complete { head: Head },
+    /// Answer with this and close the connection.
+    Refused { response: Response },
+}
+
+pub struct Response {
+    pub status: u16,
+    /// JSON text.
+    pub body: str,
+}
+
+/// An error response, `{"error": message}`.
+pub fn error_response(status: u16, message: str) -> Response {
+    Response { status, body: "{\"error\":${quote(message)}}" }
+}
+
+priv fn coded_response(status: u16, message: str, code: str) -> Response {
+    Response { status, body: "{\"error\":${quote(message)},\"code\":${quote(code)}}" }
+}
+
+priv fn quote(text: str) -> str {
+    std.json.encode(text)
+}
+
+priv fn reason(status: u16) -> str {
+    if status == 200 {
+        "OK"
+    } else if status == 400 {
+        "Bad Request"
+    } else if status == 401 {
+        "Unauthorized"
+    } else if status == 403 {
+        "Forbidden"
+    } else if status == 404 {
+        "Not Found"
+    } else if status == 405 {
+        "Method Not Allowed"
+    } else if status == 408 {
+        "Request Timeout"
+    } else if status == 413 {
+        "Content Too Large"
+    } else if status == 415 {
+        "Unsupported Media Type"
+    } else if status == 422 {
+        "Unprocessable Content"
+    } else if status == 431 {
+        "Request Header Fields Too Large"
+    } else if status == 501 {
+        "Not Implemented"
+    } else if status == 505 {
+        "HTTP Version Not Supported"
+    } else {
+        "Internal Server Error"
+    }
+}
+
+/// The bytes to write for `response`. The connection is to be closed after them.
+pub fn encode_response(response: Response) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str("HTTP/1.1 ${response.status} ${reason(response.status)}\r\n")
+    out.push_str("Content-Type: application/json\r\nContent-Length: ${response.body.len()}\r\n")
+    out.push_str("Cache-Control: no-store\r\nConnection: close\r\n\r\n")
+    out.push_str(response.body)
+    out
+}
+
+/// Every value of the header `name` (lowercase).
+pub fn header_values(head: Head, name: str) -> Vec<str> {
+    let found: Vec<str> = []
+    for header in head.headers {
+        if header.name == name {
+            found.push(header.value.clone())
+        }
+    }
+    found
+}
+
+priv fn refused(status: u16, message: str) -> HeadParse {
+    .Refused { response: error_response(status, message) }
+}
+
+/// The index of the blank line ending the head, or `data.len()`.
+priv fn head_end(data: [u8], limit: u64) -> u64 {
+    let i: u64 = 0
+    while i + 3 < data.len() && i < limit {
+        if data[i] == '\r' && data[i + 1] == '\n' && data[i + 2] == '\r' && data[i + 3] == '\n' {
+            return i
+        }
+        i += 1
+    }
+    data.len()
+}
+
+priv fn is_token_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '.'
+}
+
+priv fn is_token(text: str) -> bool {
+    if text.is_empty() {
+        return false
+    }
+    for i in 0..text.len() {
+        if !is_token_byte(text.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+/// Printable bytes, tabs and UTF-8: no control bytes, so no bare CR or LF.
+priv fn is_clean(text: str) -> bool {
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if (b < 32 && b != '\t') || b == 127 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn digits(text: str) -> bool {
+    if text.is_empty() {
+        return false
+    }
+    for i in 0..text.len() {
+        if text.byte(i) < '0' || text.byte(i) > '9' {
+            return false
+        }
+    }
+    true
+}
+
+/// Parses the request line and headers at the start of `data`, which may hold only part of them.
+pub fn parse_head(data: [u8], limits: Limits) -> HeadParse {
+    let end = head_end(data, limits.max_head_bytes)
+    if end == data.len() {
+        if data.len() > limits.max_head_bytes {
+            return refused(431, "Request headers too large")
+        }
+        return .Incomplete
+    }
+    let size = end + 4
+    if size > limits.max_head_bytes {
+        return refused(431, "Request headers too large")
+    }
+    let text: str = try { std.text.from_utf8_slice(data[0..end])? } catch {
+        std.Malformed { .. } => return refused(400, "Request headers are not UTF-8")
+    }
+    let lines = text.split("\r\n")
+    let parts = lines[0].split(" ")
+    if parts.len() != 3 || !is_token(parts[0]) || !is_clean(parts[1]) || !parts[1].starts_with("/") {
+        return refused(400, "Malformed request line")
+    }
+    if parts[2] != "HTTP/1.1" && parts[2] != "HTTP/1.0" {
+        return refused(505, "Unsupported HTTP version")
+    }
+    let headers: Vec<Header> = []
+    let length: Option<str> = .None
+    for i in 1..lines.len() {
+        let line: str = lines[i].clone()
+        let colon: u64 = try { line.find(":")? } catch { NotFound => return refused(400, "Malformed header") }
+        let name: str = line[0..colon].clone()
+        if !is_token(name) || !is_clean(line) {
+            return refused(400, "Malformed header")
+        }
+        let lower = lowercase(name)
+        let value: str = line[colon + 1..line.len()].clone().trim().clone()
+        if lower == "transfer-encoding" {
+            return refused(501, "Transfer-Encoding is not supported")
+        }
+        if lower == "content-length" {
+            if length.is_some() {
+                return refused(400, "Repeated Content-Length")
+            }
+            length = .Some(value.clone())
+        }
+        headers.push(Header { name: move lower, value: move value })
+    }
+    let body_len: u64 = 0
+    if move length is .Some(declared) {
+        if !digits(declared) {
+            return refused(400, "Invalid Content-Length")
+        }
+        body_len = try { std.text.parse_u64(declared)? } catch {
+            std.Malformed { .. } => return refused(400, "Invalid Content-Length"),
+            std.Overflow { .. } => return refused(413, "Request body too large"),
+        }
+        if body_len > limits.max_body_bytes {
+            return refused(413, "Request body too large")
+        }
+    }
+    let target: str = parts[1].clone()
+    let mark: u64 = try { target.find("?")? } catch { NotFound => target.len() }
+    let path: str = target[0..mark].clone()
+    let query: str = if mark < target.len() { target[mark + 1..target.len()].clone() } else { "" }
+    .Complete { head: Head { method: parts[0].clone(), path, query, headers, size, body_len } }
+}
+
+priv fn lowercase(text: str) -> str {
+    let out: str = ""
+    for c in text.chars() {
+        out.push_scalar(if c >= 65 && c <= 90 { c + 32 } else { c })
+    }
+    out
+}
+
+priv fn hex_digit(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' {
+        .Some(b - '0')
+    } else if b >= 'a' && b <= 'f' {
+        .Some(b - 'a' + 10)
+    } else if b >= 'A' && b <= 'F' {
+        .Some(b - 'A' + 10)
+    } else {
+        .None
+    }
+}
+
+/// Decodes `%XX`; `+` becomes a space when `plus` is set (query strings). `.None` when the
+/// result is not UTF-8 or an escape is cut short.
+priv fn percent_decode(text: str, plus: bool) -> Option<str> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == '%' {
+            if i + 2 >= text.len() {
+                return .None
+            }
+            let .Some(high) = hex_digit(text.byte(i + 1)) else { return .None }
+            let .Some(low) = hex_digit(text.byte(i + 2)) else { return .None }
+            out.push(high * 16 + low)
+            i += 3
+        } else {
+            out.push(if plus && b == '+' { ' ' } else { b })
+            i += 1
+        }
+    }
+    let decoded: str = try { std.text.from_utf8_slice(out.view_of())? } catch { std.Malformed { .. } => return .None }
+    .Some(move decoded)
+}

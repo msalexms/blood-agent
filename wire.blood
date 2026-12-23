@@ -1,0 +1,303 @@
+/// The JSON shapes of the replies, plus the key names and escape stripping the API promises.
+namespace agent
+
+@derive(std.Show)
+pub enum Shell {
+    PowerShell,
+    Pwsh,
+    Cmd,
+    Wsl { distro: str },
+    Bash,
+    PosixSsh,
+}
+
+pub enum Kind {
+    Local { shell: Shell, command: str, cwd: Option<str> },
+    Ssh { host: str, port: u16, username: str, saved_id: Option<str> },
+}
+
+pub enum Status {
+    Connecting,
+    Connected,
+    Exited { code: Option<i32> },
+    Failed { message: str },
+}
+
+/// One terminal, as the session list shows it.
+pub struct Session {
+    pub id: str,
+    pub title: str,
+    pub kind: Kind,
+    pub shell_type: Shell,
+    pub status: Status,
+    pub cols: u16,
+    pub rows: u16,
+    /// Bytes of output produced so far: the next `since`.
+    pub output_seq: u64,
+    pub has_sftp: bool,
+    pub ai_active_recently: bool,
+    /// RFC 3339, such as `2026-01-02T03:04:05Z`.
+    pub created_at: str,
+}
+
+/// The visible screen as text.
+pub struct Screen {
+    pub title: str,
+    pub cols: u64,
+    pub rows: u64,
+    pub display_offset: u64,
+    pub alt_screen: bool,
+    pub cursor_col: u64,
+    pub cursor_row: u64,
+    pub lines: Vec<str>,
+    /// Lines above the screen, when `tail` asked for some.
+    pub scrollback_tail: Option<Vec<str>>,
+}
+
+/// A piece of a terminal's output.
+pub struct Output {
+    /// Offset of the first byte returned, which is past `since` when older output was dropped.
+    pub from_seq: u64,
+    /// The `since` of the next read.
+    pub next_seq: u64,
+    pub dropped: bool,
+    /// More output was available than `max_bytes`.
+    pub truncated: bool,
+    pub text: str,
+    /// Bytes consumed, before stripping.
+    pub raw_len: u64,
+}
+
+priv fn ok(body: str) -> Response {
+    Response { status: 200, body: body.clone() }
+}
+
+priv fn optional(text: Option<str>) -> str {
+    match text {
+        .Some(value) => quote(value),
+        .None => "null",
+    }
+}
+
+priv fn string_list(items: [str]) -> str {
+    let out: str = "["
+    for i in 0..items.len() {
+        if i > 0 {
+            out.push(",")
+        }
+        out.push(quote(items[i]))
+    }
+    out.push("]")
+    out
+}
+
+priv fn shell_json(shell: Shell) -> str {
+    match shell {
+        .PowerShell => "\"power_shell\"",
+        .Pwsh => "\"pwsh\"",
+        .Cmd => "\"cmd\"",
+        .Wsl { distro } => "{\"wsl\":${quote(distro)}}",
+        .Bash => "\"bash\"",
+        .PosixSsh => "\"posix_ssh\"",
+    }
+}
+
+priv fn kind_json(kind: Kind) -> str {
+    match kind {
+        .Local { shell, command, cwd } => "{\"type\":\"local\",\"shell\":${shell_json(shell)},\"command\":${quote(command)},\"cwd\":${optional(cwd)}}",
+        .Ssh { host, port, username, saved_id } => "{\"type\":\"ssh\",\"host\":${quote(host)},\"port\":$port,\"username\":${quote(username)},\"saved_id\":${optional(saved_id)}}",
+    }
+}
+
+priv fn status_json(status: Status) -> str {
+    match status {
+        .Connecting => "{\"state\":\"connecting\"}",
+        .Connected => "{\"state\":\"connected\"}",
+        .Exited { code } => match code {
+            .Some(number) => "{\"state\":\"exited\",\"detail\":$number}",
+            .None => "{\"state\":\"exited\",\"detail\":null}",
+        },
+        .Failed { message } => "{\"state\":\"error\",\"detail\":${quote(message)}}",
+    }
+}
+
+priv fn session_json(session: Session) -> str {
+    let head = "{\"id\":${quote(session.id)},\"title\":${quote(session.title)},\"kind\":${kind_json(session.kind)}"
+    let middle = ",\"shell_type\":${shell_json(session.shell_type)},\"status\":${status_json(session.status)},\"cols\":${session.cols},\"rows\":${session.rows}"
+    let tail = ",\"output_seq\":${session.output_seq},\"has_sftp\":${session.has_sftp},\"ai_active_recently\":${session.ai_active_recently},\"created_at\":${quote(session.created_at)}}"
+    "$head$middle$tail"
+}
+
+pub fn health_response(config: Config, mode: Mode, sessions_count: u64) -> Response {
+    ok("{\"ok\":true,\"version\":${quote(config.version)},\"port\":${config.port},\"sessions_count\":$sessions_count,\"permission_mode\":\"${mode_name(mode)}\"}")
+}
+
+pub fn sessions_response(sessions: [Session]) -> Response {
+    let out: str = "["
+    for i in 0..sessions.len() {
+        if i > 0 {
+            out.push(",")
+        }
+        out.push(session_json(sessions[i]))
+    }
+    out.push("]")
+    ok(out)
+}
+
+pub fn screen_response(screen: Screen) -> Response {
+    let out: str = "{\"title\":${quote(screen.title)},\"cols\":${screen.cols},\"rows\":${screen.rows},\"display_offset\":${screen.display_offset},\"alt_screen\":${screen.alt_screen}"
+    out.push(",\"cursor\":{\"col\":${screen.cursor_col},\"row\":${screen.cursor_row}},\"lines\":${string_list(screen.lines.view_of())}")
+    if screen.scrollback_tail is .Some(tail) {
+        out.push(",\"scrollback_tail\":${string_list(tail.view_of())}")
+    }
+    out.push("}")
+    ok(out)
+}
+
+pub fn output_response(output: Output) -> Response {
+    ok("{\"from_seq\":${output.from_seq},\"next_seq\":${output.next_seq},\"dropped\":${output.dropped},\"truncated\":${output.truncated},\"text\":${quote(output.text)},\"raw_len\":${output.raw_len}}")
+}
+
+pub fn input_response(id: str) -> Response {
+    ok("{\"ok\":true,\"session_id\":${quote(id)}}")
+}
+
+pub fn session_not_found(id: str) -> Response {
+    error_response(404, "Session '$id' not found")
+}
+
+/// The contents of the `runtime.json` file clients read to find the server and its token.
+pub fn runtime_json(config: Config, pid: u64, started_at: str) -> str {
+    "{\"pid\":$pid,\"port\":${config.port},\"token\":${optional(config.token)},\"started_at\":${quote(started_at)},\"version\":${quote(config.version)}}"
+}
+
+priv fn named_key(name: str) -> Option<str> {
+    let table: [(str, str); 36] = [
+        ("enter", "\r"), ("return", "\r"), ("cr", "\r"), ("lf", "\n"), ("tab", "\t"),
+        ("shift+tab", "\x1b[Z"), ("backtab", "\x1b[Z"), ("esc", "\x1b"), ("escape", "\x1b"),
+        ("backspace", "\x7f"), ("bs", "\x7f"), ("space", " "),
+        ("up", "\x1b[A"), ("down", "\x1b[B"), ("right", "\x1b[C"), ("left", "\x1b[D"),
+        ("home", "\x1b[H"), ("end", "\x1b[F"), ("insert", "\x1b[2~"), ("delete", "\x1b[3~"),
+        ("del", "\x1b[3~"), ("pgup", "\x1b[5~"), ("pageup", "\x1b[5~"), ("pgdn", "\x1b[6~"),
+        ("pagedown", "\x1b[6~"), ("f1", "\x1bOP"), ("f2", "\x1bOQ"), ("f3", "\x1bOR"),
+        ("f4", "\x1bOS"), ("f5", "\x1b[15~"), ("f6", "\x1b[17~"), ("f7", "\x1b[18~"),
+        ("f8", "\x1b[19~"), ("f9", "\x1b[20~"), ("f10", "\x1b[21~"), ("f11", "\x1b[23~"),
+    ]
+    for i in 0..36 {
+        if table[i].0 == name {
+            return .Some(table[i].1.clone())
+        }
+    }
+    if name == "f12" {
+        return .Some("\x1b[24~")
+    }
+    .None
+}
+
+/// The terminal input for named keys such as `Enter`, `Up`, `Ctrl+C` or `Alt+x`. A name it does
+/// not know is sent as it is.
+pub fn encode_keys(keys: [str]) -> str {
+    let out: str = ""
+    for i in 0..keys.len() {
+        let key: str = keys[i].clone()
+        let trimmed: str = key.trim().clone()
+        let lower = lowercase(trimmed)
+        if named_key(lower) is .Some(sequence) {
+            out.push(sequence)
+        } else if lower.starts_with("ctrl+") || lower.starts_with("c-") {
+            let at: u64 = if lower.starts_with("c-") { 2 } else { 5 }
+            if at < lower.len() {
+                let b = lower.byte(at)
+                if b >= 'a' && b <= 'z' {
+                    out.push_byte(b - 'a' + 1)
+                } else if b == '[' || b == '\\' || b == ']' {
+                    out.push_byte(b - 64)
+                }
+            }
+        } else if lower.starts_with("alt+") || lower.starts_with("m-") {
+            let at: u64 = if lower.starts_with("m-") { 2 } else { 4 }
+            out.push("\x1b")
+            out.push(trimmed[at..trimmed.len()])
+        } else {
+            out.push(key)
+        }
+    }
+    out
+}
+
+/// Where the escape sequence starting at `data[at]` (an ESC) ends.
+priv fn escape_end(data: [u8], at: u64) -> u64 {
+    let len = data.len()
+    let i = at + 1
+    if i >= len {
+        return len
+    }
+    let kind = data[i]
+    if kind == '[' {
+        i += 1
+        while i < len {
+            let b = data[i]
+            i += 1
+            if b >= 0x40 && b <= 0x7e {
+                break
+            }
+        }
+        return i
+    }
+    let is_osc = kind == ']'
+    if is_osc || kind == 'P' || kind == 'X' || kind == '^' || kind == '_' {
+        i += 1
+        while i < len {
+            if is_osc && data[i] == 7 {
+                return i + 1
+            }
+            if data[i] == 27 && i + 1 < len && data[i + 1] == '\\' {
+                return i + 2
+            }
+            i += 1
+        }
+        return i
+    }
+    if kind == '(' || kind == ')' || kind == '*' || kind == '+' || kind == '-' || kind == '.' || kind == '/' || kind == '#' || kind == '%' || kind == ' ' {
+        return std.num.min(i + 2, len)
+    }
+    i + 1
+}
+
+/// `data` as plain text: escape sequences and control bytes removed (newline and tab stay),
+/// `\r\n` turned into `\n`, and backspace erasing within its line.
+pub fn strip_ansi(data: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    let at_column_zero = true
+    let i: u64 = 0
+    while i < data.len() {
+        let b = data[i]
+        if b == 27 {
+            i = escape_end(data, i)
+            continue
+        }
+        if b == '\r' {
+            if i + 1 < data.len() && data[i + 1] == '\n' {
+                out.push_byte('\n')
+                i += 1
+            }
+            at_column_zero = true
+        } else if b == '\n' {
+            out.push_byte(b)
+            at_column_zero = true
+        } else if b == 8 {
+            if !at_column_zero && !out.is_empty() && out.byte(out.len() - 1) != '\n' {
+                let keep = out.len() - 1
+                while keep > 0 && (out.byte(keep) & 0xc0) == 0x80 {
+                    keep -= 1
+                }
+                out.truncate(keep)
+            }
+        } else if (b >= 32 && b != 127) || b == '\t' {
+            out.push_byte(b)
+            at_column_zero = false
+        }
+        i += 1
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
