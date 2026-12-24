@@ -64,49 +64,59 @@ pub fn call(runtime: Runtime, method: str, path: str, body: str, timeout_ms: u64
         }
         std.sys.Clock.sleep(std.time.millis(5))
     }
-    let .Some(response) = parse_response(std.text.from_utf8_lossy(data.view_of())) else {
+    let .Some(response) = parse_response(data.view_of()) else {
         fail std.sys.IoError { kind: .Invalid, path: "" }
     }
     response.clone()
 }
 
-/// The first final answer in `text`: `HTTP/1.1 200 OK`, headers, a blank line and the body.
-/// `.None` when it isn't one, or it was cut short of its `Content-Length`.
-priv fn parse_response(text: str) -> Option<Response> {
-    let rest: str = text.clone()
+/// The first final answer in `data`: `HTTP/1.1 200 OK`, headers, a blank line and the body.
+/// `.None` when it isn't one, or it was cut short.
+priv fn parse_response(data: [u8]) -> Option<Response> {
+    let from: u64 = 0
     loop {
-        if !rest.starts_with("HTTP/1.") || rest.len() < 12 || rest.byte(8) != ' ' || !digits(rest[9..12].clone()) {
+        let end: u64 = from
+        while end + 4 <= data.len && !(data[end] == '\r' && data[end + 1] == '\n' && data[end + 2] == '\r' && data[end + 3] == '\n') {
+            end += 1
+        }
+        if end + 4 > data.len {
+            return .None
+        }
+        let head: str = std.text.from_utf8_lossy(data[from..end])
+        if !head.starts_with("HTTP/1.") || head.len() < 12 || head.byte(8) != ' ' || !digits(head[9..12].clone()) {
             return .None
         }
         let status: u16 = 0
         for i in 9u64..12 {
-            status = status * 10 + (rest.byte(i) - '0').to_u16()
+            status = status * 10 + (head.byte(i) - '0').to_u16()
         }
-        let end: u64 = try { rest.find("\r\n\r\n")? } catch { NotFound => return .None }
-        let head: str = rest[0..end].clone()
-        let body: str = rest[end + 4..rest.len()].clone()
+        from = end + 4
         if status >= 100 && status < 200 {
             // `100 Continue` and the like come before the real answer.
-            rest = move body
             continue
         }
+        let length: u64 = data.len - from
+        let coding: str = ""
         for line in head.split("\r\n") {
             let colon: u64 = try { line.find(":")? } catch { NotFound => continue }
             let name: str = lowercase(line[0..colon].clone())
+            let value: str = line[colon + 1..line.len()].clone().trim().clone()
             if name == "transfer-encoding" {
-                return .None
+                coding = lowercase(value)
+            } else if name == "content-length" {
+                length = try { std.text.parse_u64(value)? } catch { _ => return .None }
             }
-            if name != "content-length" {
-                continue
-            }
-            let declared: str = line[colon + 1..line.len()].clone().trim().clone()
-            let length: u64 = try { std.text.parse_u64(declared)? } catch { _ => return .None }
-            let bytes = std.bytes.of_str(body)
-            if bytes.len() < length {
-                return .None
-            }
-            body = std.text.from_utf8_lossy(bytes[0..length])
         }
-        return .Some(Response { status, body: move body })
+        if coding == "chunked" {
+            // It wins over a `Content-Length`.
+            return match dechunk(data[from..data.len], data.len) {
+                .Complete { body, .. } => .Some(Response { status, body: std.text.from_utf8_lossy(body.view_of()) }),
+                _ => .None,
+            }
+        }
+        if !coding.is_empty() || data.len - from < length {
+            return .None
+        }
+        return .Some(Response { status, body: std.text.from_utf8_lossy(data[from..from + length]) })
     }
 }

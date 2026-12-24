@@ -17,8 +17,8 @@ test "runtime.json is read back and answers are parsed" {
     }
     assert sent.status == 404
     assert sent.body.contains("nope")
-    assert parse_response("HTTP/1.1 2x0 OK\r\n\r\n").is_none()
-    assert parse_response("HTTP/1.1 200 OK\r\n").is_none()
+    assert parse_response(std.bytes.of_str("HTTP/1.1 2x0 OK\r\n\r\n")).is_none()
+    assert parse_response(std.bytes.of_str("HTTP/1.1 200 OK\r\n")).is_none()
 }
 
 test "a call without a server, or that smuggles a header, fails" {
@@ -35,11 +35,14 @@ test "a call without a server, or that smuggles a header, fails" {
 }
 
 test "answers are framed by their length and interim ones skipped" {
-    let .Some(got) = parse_response("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\ncontent-length: 3\r\n\r\nabcEXTRA") else { assert false; return }
+    let .Some(got) = parse_response(std.bytes.of_str("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\ncontent-length: 3\r\n\r\nabcEXTRA")) else { assert false; return }
     assert got.status == 200 && got.body == "abc"
-    let .Some(plain) = parse_response("HTTP/1.0 200 OK\r\n\r\nto the end") else { assert false; return }
+    let .Some(plain) = parse_response(std.bytes.of_str("HTTP/1.0 200 OK\r\n\r\nto the end")) else { assert false; return }
     assert plain.body == "to the end"
-    for bad in ["HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nabc", "HTTP/1.1 200 OK\r\nContent-Length: x\r\n\r\nabc", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n", "HTTP/1.1 100 Continue\r\n\r\n"] {
-        assert parse_response(bad).is_none()
+    // A letter cut in two by the chunks.
+    let .Some(pieces) = parse_response(std.bytes.of_str("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\na\r\n2\r\né\r\n0\r\n\r\n")) else { assert false; return }
+    assert pieces.body == "aé"
+    for bad in ["HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nabc", "HTTP/1.1 200 OK\r\nContent-Length: x\r\n\r\nabc", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n", "HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n\r\nx", "HTTP/1.1 100 Continue\r\n\r\n"] {
+        assert parse_response(std.bytes.of_str(bad)).is_none()
     }
 }

@@ -481,7 +481,7 @@ pub const CONTINUE: str = "HTTP/1.1 100 Continue\r\n\r\n"
 /// [[CONTINUE]].
 pub fn wants_continue(data: [u8], config: Config) -> bool {
     match parse_head(data, config.limits) {
-        .Complete { head } => head.expects_continue && head.body_len > 0 && data.len() == head.size,
+        .Complete { head } => head.expects_continue && (head.body_len > 0 || head.chunked) && data.len() == head.size,
         _ => false,
     }
 }
@@ -493,6 +493,14 @@ priv fn decide(data: [u8], config: Config, mode: Mode) -> Step {
         .Complete { head } => {
             if guard(head, config) is .Some(refusal) {
                 return reply(refusal.clone())
+            }
+            if head.chunked {
+                return match dechunk(data[head.size..data.len()], config.limits.max_body_bytes) {
+                    .Incomplete => .Incomplete,
+                    .Bad => reply(error_response(400, "Malformed chunked body")),
+                    .TooLarge => reply(error_response(413, "Request body too large")),
+                    .Complete { body, .. } => route(head, body.view_of(), mode),
+                }
             }
             if data.len() - head.size < head.body_len {
                 return .Incomplete

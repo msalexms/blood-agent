@@ -1,0 +1,40 @@
+namespace agent
+
+priv fn joined(text: str, max: u64) -> str {
+    match dechunk(std.bytes.of_str(text), max) {
+        .Incomplete => "more",
+        .Bad => "bad",
+        .TooLarge => "large",
+        .Complete { body, size } => "$size ${std.text.from_utf8_lossy(body.view_of())}",
+    }
+}
+
+test "pieces are put together" {
+    assert joined("5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n", 100) == "26 hello world"
+    assert joined("0\r\n\r\n", 0) == "5 "
+    assert joined("A\r\n0123456789\r\n000\r\n\r\n", 10) == "22 0123456789"
+    // A line break in the data is data; extensions and trailers are ignored.
+    assert joined("2;a=b;c=\"d\"\r\n\r\n\r\n0 ;x\r\nX: y\r\nZ: w\r\n\r\nNEXT", 9) == "37 \r\n"
+}
+
+test "every cut of a body asks for more" {
+    let whole: str = "5;x=1\r\nhello\r\n0\r\nX: y\r\n\r\n"
+    for i in 0..whole.len() {
+        assert joined(whole[0..i], 100) == "more"
+    }
+    assert joined(whole, 100) == "${whole.len()} hello"
+}
+
+test "broken or huge pieces are refused" {
+    for bad in ["x\r\n", "\r\n", "-1\r\n", "0x5\r\nhello\r\n", "5 5\r\n", "5\nhello\r\n", "5\r\nhelloX\r\n", "5\rX", "1\r\nab\r\n", "0\r\nX: y\n\r\n"] {
+        assert joined(bad, 100) == "bad"
+    }
+    assert joined("5\r\n", 4) == "large"
+    assert joined("3\r\nabc\r\n2\r\n", 4) == "large"
+    for huge in ["ffffffffffffffff", "fffffffffffffffffffffffffffff", "10000000000000000"] {
+        assert joined("$huge\r\n", 100) == "large"
+        assert joined("1\r\na\r\n$huge\r\n", 100) == "large"
+    }
+    assert joined("1;${std.text.repeat("x", 5000)}", 100) == "bad"
+    assert joined(std.text.repeat("1;${std.text.repeat("x", 2000)}\r\na\r\n", 20), 100) == "bad"
+}

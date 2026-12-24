@@ -1,0 +1,108 @@
+/// Bodies sent in pieces (RFC 9112, section 7.1).
+namespace agent
+
+enum Unchunked {
+    /// Read more and try again.
+    Incomplete,
+    /// The body, and how many bytes it took to send it.
+    Complete { body: Vec<u8>, size: u64 },
+    Bad,
+    TooLarge,
+}
+
+/// Longest size line or trailer line.
+priv const MAX_CHUNK_LINE: u64 = 4096
+
+/// Bytes that sizes, extensions and trailers may take, besides eight for each byte of the body.
+priv const MAX_OVERHEAD: u64 = 16384
+
+/// Where the line that starts at `from` ends, `data.len` if that can't be seen yet, or `.None`
+/// if it is too long or has a line break that isn't CRLF.
+priv fn line_end(data: [u8], from: u64) -> Option<u64> {
+    let i: u64 = from
+    while i < data.len {
+        if data[i] == '\n' || i - from > MAX_CHUNK_LINE {
+            return .None
+        }
+        if data[i] == '\r' {
+            if i + 1 >= data.len {
+                return .Some(data.len)
+            }
+            return if data[i + 1] == '\n' { .Some(i) } else { .None }
+        }
+        i += 1
+    }
+    .Some(data.len)
+}
+
+/// The size at the start of a chunk's first line. What an extension says is ignored, and a size
+/// that doesn't fit is the largest there is.
+priv fn chunk_size(line: [u8]) -> Option<u64> {
+    let size: u64 = 0
+    let i: u64 = 0
+    while i < line.len {
+        let .Some(digit) = hex_digit(line[i]) else { break }
+        size = if size > 0x0fff_ffff_ffff_ffff { 0xffff_ffff_ffff_ffff } else { size * 16 + digit.to_u64() }
+        i += 1
+    }
+    if i == 0 {
+        return .None
+    }
+    while i < line.len && (line[i] == ' ' || line[i] == '\t') {
+        i += 1
+    }
+    if i < line.len && line[i] != ';' {
+        return .None
+    }
+    .Some(size)
+}
+
+/// Puts together the body at the start of `data`, of `max` bytes at most. Trailers are dropped.
+fn dechunk(data: [u8], max: u64) -> Unchunked {
+    let body: Vec<u8> = []
+    let at: u64 = 0
+    loop {
+        if at - body.len() > MAX_OVERHEAD.saturating_add(body.len().saturating_mul(8)) {
+            return .Bad
+        }
+        let .Some(end) = line_end(data, at) else { return .Bad }
+        if end == data.len {
+            return .Incomplete
+        }
+        let .Some(size) = chunk_size(data[at..end]) else { return .Bad }
+        at = end + 2
+        if size == 0 {
+            break
+        }
+        if size > max - body.len() {
+            return .TooLarge
+        }
+        if data.len - at < size + 2 {
+            // Enough to see that the piece isn't followed by a line break, or not.
+            return .Incomplete
+        }
+        for b in data[at..at + size] {
+            body.push(b)
+        }
+        at += size
+        if data[at] != '\r' || data[at + 1] != '\n' {
+            return .Bad
+        }
+        at += 2
+    }
+    let trailers: u64 = at
+    loop {
+        if at - trailers > MAX_OVERHEAD {
+            return .Bad
+        }
+        let .Some(end) = line_end(data, at) else { return .Bad }
+        if end == data.len {
+            return .Incomplete
+        }
+        let last: bool = end == at
+        at = end + 2
+        if last {
+            return .Complete { body: body, size: at }
+        }
+    }
+}

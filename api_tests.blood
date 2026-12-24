@@ -210,7 +210,7 @@ test "malformed requests" {
         assert status(step(request("GET", "/health", "$GOOD$header\r\n", ""), .FullAccess)) == 400
     }
     assert status(step(request("GET", "/health", "${GOOD}Content-Length: 0\r\nContent-Length: 0\r\n", ""), .FullAccess)) == 400
-    assert status(step(request("POST", "/health", "${GOOD}Transfer-Encoding: chunked\r\n", ""), .FullAccess)) == 411
+    assert status(step(request("POST", "/health", "${GOOD}Transfer-Encoding: chunked\r\n", "zz\r\n"), .FullAccess)) == 400
     assert status(step(request("POST", "/health", "${GOOD}Transfer-Encoding: gzip, chunked\r\n", ""), .FullAccess)) == 501
     // Two ways to frame the body at once.
     assert status(step(request("POST", "/health", "${GOOD}Transfer-Encoding: chunked\r\nContent-Length: 3\r\n", "abc"), .FullAccess)) == 400
@@ -339,4 +339,16 @@ test "a client that waits for 100 Continue is told once its headers pass" {
     assert status(step(request("POST", "/x", "${GOOD}Expect: tea\r\n", ""), .FullAccess)) == 417
     // HTTP/1.0 doesn't have it.
     assert !wants_continue(std.bytes.of_str("POST /x HTTP/1.0\r\n$headers\r\n"), config())
+}
+
+test "a body in chunks is the same as a whole one" {
+    let typed = "${GOOD}Content-Type: application/json\r\nTransfer-Encoding: Chunked\r\n"
+    let raw = request("POST", "/api/v1/sessions/a/input", typed, "7\r\n{\"text\"\r\n5\r\n:\"a\"}\r\n0\r\n\r\n")
+    assert outcome(step(raw, .FullAccess)) == "input a a"
+    assert outcome(step(raw[0..raw.len() - 1], .FullAccess)) == "incomplete"
+    let held = request("POST", "/api/v1/sessions/a/input", "${typed}Expect: 100-continue\r\n", "")
+    assert wants_continue(std.bytes.of_str(held), config())
+    let small = Config { token: .None, version: "1", port: 1, limits: Limits { max_body_bytes: 4 } }
+    let big = std.bytes.of_str("POST /x HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n5\r\n")
+    assert status(handle(big, small, .FullAccess)) == 413
 }

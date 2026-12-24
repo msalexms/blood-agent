@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.6.0
+
+- Bodies in chunks, which RFC 9112 says a recipient must read, in requests and in what `call` gets.
+  They used to be refused with 411.
+
 ## 0.5.0
 
 Read against RFC 9112, RFC 9110 and ECMA-48:

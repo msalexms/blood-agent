@@ -1,5 +1,5 @@
 /// Just enough HTTP/1.1 (RFC 9112, RFC 9110) for a loopback API: one request per connection, bodies framed by
-/// `Content-Length`, hard size limits, no I/O.
+/// `Content-Length` or sent in chunks, hard size limits, no I/O.
 namespace agent
 
 @derive(Copy)
@@ -32,6 +32,8 @@ pub struct Head {
     pub body_len: u64,
     /// The client asked to be told before it sends the body (`Expect: 100-continue`).
     pub expects_continue: bool = false,
+    /// The body comes in chunks and `body_len` says nothing.
+    pub chunked: bool = false,
 }
 
 pub enum HeadParse {
@@ -334,10 +336,8 @@ priv fn parse_head_at(data: [u8], limits: Limits) -> HeadParse {
         if length.is_some() || old {
             return refused(400, "Ambiguous request body")
         }
-        return if coding == "chunked" {
-            refused(411, "Send a Content-Length instead of chunks")
-        } else {
-            refused(501, "Transfer-Encoding is not supported")
+        if coding != "chunked" {
+            return refused(501, "Transfer-Encoding is not supported")
         }
     }
     let body_len: u64 = 0
@@ -357,7 +357,7 @@ priv fn parse_head_at(data: [u8], limits: Limits) -> HeadParse {
     let mark: u64 = try { target.find("?")? } catch { NotFound => target.len() }
     let path: str = target[0..mark].clone()
     let query: str = if mark < target.len() { target[mark + 1..target.len()].clone() } else { "" }
-    .Complete { head: Head { method: parts[0].clone(), path, query, headers, size, body_len, expects_continue } }
+    .Complete { head: Head { method: parts[0].clone(), path, query, headers, size, body_len, expects_continue, chunked: !coding.is_empty() } }
 }
 
 priv fn lowercase(text: str) -> str {
@@ -368,7 +368,7 @@ priv fn lowercase(text: str) -> str {
     out
 }
 
-priv fn hex_digit(b: u8) -> Option<u8> {
+fn hex_digit(b: u8) -> Option<u8> {
     if b >= '0' && b <= '9' {
         .Some(b - '0')
     } else if b >= 'a' && b <= 'f' {
