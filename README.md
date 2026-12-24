@@ -1,13 +1,20 @@
 # blood-agent
 
-A local agent API for terminal apps written in [Blood](https://github.com/anomalyco/blood):
-AI tools list the app's terminals, open and close local shells, read them, type into them, run
-commands and wait for output, over HTTP on `127.0.0.1` with a bearer token and permission modes.
-It speaks the wire format of ams-term's agent API, so the same clients work for those routes.
+**A local agent API for terminal apps written in Blood.** AI tools list the app's terminals, open and close local shells, read them, type into them, run commands and wait for output, over HTTP on `127.0.0.1` with a bearer token and permission modes. It speaks the wire format of [ams-term](https://github.com/msalexms/ams-term)'s agent API, so the same clients work for those routes.
 
+Requires Blood 0.0.19. Blood is pre-alpha, so expect this library to change with it.
+
+## Install
+
+In your `package.blood`:
+
+```blood
+deps: [
+    Dep { name: "agent", source: .Git { url: "https://github.com/msalexms/blood-agent", tag: "v0.6.0" }, caps: [.Clock, .Net] }
+]
 ```
-Dep { name: "agent", source: .Git { url: "https://github.com/OWNER/blood-agent", tag: "v0.6.0" }, caps: [.Clock, .Net] }
-```
+
+Then run `blood pkg lock`.
 
 ## Use
 
@@ -15,7 +22,7 @@ The library owns the protocol; your app owns the terminals. Poll the server from
 what each request asks and reply. `.Exec` and `.Wait` take longer than one turn: keep a state
 machine and reply when it yields.
 
-```
+```blood
 priv struct Running { priv conn: u64, priv session: str, priv exec: agent.Exec, priv done: bool }
 
 // Once per turn of the loop.
@@ -53,8 +60,6 @@ for i in 0..app.execs.len() {
 }
 ```
 
-[`e2e/host.blood.in`](e2e/host.blood.in) is a complete host with real ConPTY shells.
-
 What each turn owes an `Exec` or `Wait`:
 
 - Feed it every byte its terminal printed since the last turn, in order and only once, with the
@@ -74,6 +79,8 @@ Answer an unknown terminal with `agent.session_not_found(id)`, and failures with
 Without the server helper, `agent.handle(bytes, config, mode)` is the whole API as a pure
 function: it says to read more, send a reply, or perform an action. `agent.encode_response`
 turns the reply into bytes.
+
+`parse_runtime` and `call` are the client side: read `runtime.json` and send one request.
 
 ## Routes
 
@@ -128,12 +135,12 @@ repeated (seen with PowerShell and Git bash). A timed out command is not interru
 in one terminal at the same time interleave. No regular expressions, no SSH session opening,
 no WebSocket or MCP.
 
-## Test
+## Develop
 
-`blood test` runs the unit tests. `e2e.ps1` drives `cmd`, Windows PowerShell, PowerShell 7,
-Git bash and WSL on real ConPTYs; **read the warning at its top first**: antivirus software may
-flag the test host and remove programs it started.
+```sh
+blood test
+```
 
-`parse_runtime` and `call` are the client side: read `runtime.json` and send one request.
+## License
 
-MIT license.
+MIT, see [LICENSE](LICENSE).

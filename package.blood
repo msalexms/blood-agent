@@ -2,5 +2,6 @@
 /// loopback HTTP, with a bearer token and permission modes.
 Package {
     name: "agent"
+    version: "0.6.0"
     src: "."
 }
