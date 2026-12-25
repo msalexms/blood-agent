@@ -1,8 +1,26 @@
+<p align="center"><img src=".github/header.svg" alt="blood-agent: Let AI tools drive your app's terminals over loopback HTTP" width="100%"></p>
+
 # blood-agent
 
-**A local agent API for terminal apps written in Blood.** AI tools list the app's terminals, open and close local shells, read them, type into them, run commands and wait for output, over HTTP on `127.0.0.1` with a bearer token and permission modes. It speaks the wire format of [ams-term](https://github.com/msalexms/ams-term)'s agent API, so the same clients work for those routes.
+[![CI](https://github.com/msalexms/blood-agent/actions/workflows/test.yml/badge.svg?branch=main)](https://github.com/msalexms/blood-agent/actions/workflows/test.yml) [![Release](https://img.shields.io/github/v/release/msalexms/blood-agent?color=d3202f)](https://github.com/msalexms/blood-agent/releases) ![Blood 0.0.19](https://img.shields.io/badge/Blood-0.0.19-d3202f) ![Platforms: Linux, Windows](https://img.shields.io/badge/platform-Linux%20%7C%20Windows-grey) [![Licence: MIT](https://img.shields.io/badge/licence-MIT-grey)](LICENSE)
+
+**A local agent API for terminal apps written in Blood.**
+
+AI tools list the app's terminals, open and close local shells, read them, type into them, run
+commands and wait for output, over HTTP on `127.0.0.1` with a bearer token and permission modes. It
+speaks the wire format of [ams-term](https://github.com/msalexms/ams-term)'s agent API, so the same
+clients work for those routes.
 
 Requires Blood 0.0.19. Blood is pre-alpha, so expect this library to change with it.
+
+## Features
+
+- A non-blocking server your own loop polls; your app keeps the terminals.
+- Three modes: Full Access, Read Only and Paused.
+- `Exec` runs a command and returns its output and exit code; `Wait` waits for a text or for silence.
+- Browser requests and foreign `Host` headers are refused.
+- A client side for command-line tools and MCP servers: `parse_runtime` and `call`.
+- The whole API also as a pure function, `handle`.
 
 ## Install
 
@@ -16,11 +34,11 @@ deps: [
 
 Then run `blood pkg lock`.
 
-## Use
+## Quick start
 
 The library owns the protocol; your app owns the terminals. Poll the server from your loop, do
 what each request asks and reply. `.Exec` and `.Wait` take longer than one turn: keep a state
-machine and reply when it yields.
+machine and reply when it yields. In this sketch `app` stands for your program:
 
 ```blood
 priv struct Running { priv conn: u64, priv session: str, priv exec: agent.Exec, priv done: bool }
@@ -35,6 +53,7 @@ for request in server.poll(config, app.mode) {
         .ReadOutput { id, since, max_bytes, strip } => server.reply(conn, app.output(id, since, max_bytes, strip)),
         .SendInput { id, input } => server.reply(conn, app.type_into(id, input)),
         .OpenLocal { request: wanted } => server.reply(conn, app.open(wanted)),   // agent.session_response(..)
+        .OpenSaved { saved_id, title } => server.reply(conn, app.open_saved(saved_id, title)),
         .CloseSession { id } => server.reply(conn, app.close(id)),                // agent.closed_response(id)
         .Exec { id, command, timeout_ms, max_bytes } => {
             // Unknown `id`: reply agent.session_not_found(id) instead.
@@ -60,6 +79,10 @@ for i in 0..app.execs.len() {
 }
 ```
 
+## Guide
+
+### Exec and Wait
+
 What each turn owes an `Exec` or `Wait`:
 
 - Feed it every byte its terminal printed since the last turn, in order and only once, with the
@@ -76,13 +99,16 @@ an SSH stream can hide the wrapper line with `termstream.EchoFilter` and the sam
 Answer an unknown terminal with `agent.session_not_found(id)`, and failures with
 `agent.open_failed(reason)`, `agent.exec_failed(reason)` or `agent.error_response(500, message)`.
 
-Without the server helper, `agent.handle(bytes, config, mode)` is the whole API as a pure
-function: it says to read more, send a reply, or perform an action. `agent.encode_response`
-turns the reply into bytes.
+### Without the server helper
 
-`parse_runtime` and `call` are the client side: read `runtime.json` and send one request.
+`agent.handle(bytes, config, mode)` is the whole API as a pure function: it says to read more, send
+a reply, or perform an action. `agent.encode_response` turns the reply into bytes.
 
-## Routes
+### The client side
+
+`parse_runtime` and `call` read `runtime.json` and send one request.
+
+### Routes
 
 | Route | Mode needed |
 |---|---|
@@ -102,21 +128,39 @@ turns the reply into bytes.
 `pattern` is a plain substring: `is_regex: true` gets 400. `idle_ms` counts only without a
 `pattern`.
 
-## Security
+### Security
 
 - The server binds `127.0.0.1` only.
 - A `Host` header that is not loopback, or any `Origin` header, gets 403 (400 with no `Host`), so web
   pages and DNS rebinding cannot reach the API.
 - Tokens are compared in constant time. The app makes the token (from `std.sys.Random`) and
-  stores it; `agent.runtime_json` builds the `runtime.json` clients read it from.
+  stores it; `agent.runtime_json` builds the `runtime.json` clients read it from. With
+  `token: .None` in `Config`, no token is asked for.
 - Heads are limited to 16 KiB, bodies to 4 MiB, connections to 16; slow clients are dropped.
 - `GET /health` tells any local process the version, terminal count and mode.
+
+## API
+
+| Name | What it is |
+| --- | --- |
+| `Server.open`, `port`, `poll`, `reply`, `is_waiting`, `close` | the server |
+| `Config`, `Limits`, `Mode` | token, version, limits and what agents may do |
+| `Pending`, `Action` | what a request asks your app to do |
+| `health_response`, `sessions_response`, `screen_response`, `output_response` and the rest | the replies |
+| `Exec.new`, `input`, `feed`, `finish`; `Wait.new`, `seq`, `feed`, `finish` | commands and waits over several turns |
+| `handle`, `encode_response`, `wants_continue` | the API without sockets |
+| `parse_runtime`, `call`, `runtime_json` | finding and calling a server |
+| `strip_ansi`, `encode_keys` | terminal output as plain text, and named keys as bytes |
+
+## Platforms
+
+Linux and Windows. Every change is tested on Linux.
 
 ## Standards
 
 | Document | What is covered |
 | --- | --- |
-| [RFC 9112](https://www.rfc-editor.org/rfc/rfc9112), [RFC 9110](https://www.rfc-editor.org/rfc/rfc9110) | an HTTP/1.1 server with one request per connection and bodies framed by `Content-Length` or in chunks |
+| [RFC 9112](https://www.rfc-editor.org/rfc/rfc9112), [RFC 9110](https://www.rfc-editor.org/rfc/rfc9110) | the HTTP/1.1 a loopback API needs: one request per connection, bodies framed by `Content-Length` or in chunks, `Expect: 100-continue`. Not TLS, persistent connections or other transfer codings |
 | [RFC 6750](https://www.rfc-editor.org/rfc/rfc6750) | the token in the `Authorization` header |
 | ECMA-48 and [xterm's sequences](https://invisible-island.net/xterm/ctlseqs/ctlseqs.html) | what `strip_ansi` removes and the bytes of named keys |
 
@@ -124,23 +168,28 @@ Arrows are sent in their normal form, not the one of application mode.
 
 ## Limits
 
-One request per connection (`Connection: close`). Trailers after a chunked body are dropped.
-At most 16 connections at once, pending execs and waits included.
-`poll` never blocks and there is nothing to wait on, so call it on each turn of your loop.
-A request you never `reply` to holds its connection until the client leaves.
+- One request per connection (`Connection: close`). Trailers after a chunked body are dropped.
+- At most 16 connections at once, pending execs and waits included.
+- `poll` never blocks and there is nothing to wait on, so call it on each turn of your loop.
+  A request you never `reply` to holds its connection until the client leaves.
+- Exec reads the output from the raw stream, so it sees what the shell and ConPTY wrote: a line
+  wider than the terminal may come back broken at the width, with the character at the break
+  repeated (seen with PowerShell and Git bash).
+- A timed out command is not interrupted. Two execs in one terminal at the same time interleave.
+- No regular expressions, WebSocket or MCP. SSH sessions can only be opened if the user saved them.
 
-Exec reads the output from the raw stream, so it sees what the shell and ConPTY wrote: a line
-wider than the terminal may come back broken at the width, with the character at the break
-repeated (seen with PowerShell and Git bash). A timed out command is not interrupted. Two execs
-in one terminal at the same time interleave. No regular expressions, no SSH session opening,
-no WebSocket or MCP.
-
-## Develop
+## Development
 
 ```sh
 blood test
 ```
 
-## License
+## Related
+
+- [blood-termstream](https://github.com/msalexms/blood-termstream): `EchoFilter`, to hide the wrapper of an exec.
+- [blood-winshells](https://github.com/msalexms/blood-winshells): the shells to offer when one is opened.
+- [blood-mcp](https://github.com/msalexms/blood-mcp): to offer these terminals to AI tools as an MCP server.
+
+## Licence
 
 MIT, see [LICENSE](LICENSE).
