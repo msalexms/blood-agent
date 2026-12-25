@@ -1,0 +1,285 @@
+/// Work an agent starts apart from the terminals: commands in their own channel, followed logs
+/// and folder syncs. A [[Job]] is only its state; the host runs the work, keeps the output in a
+/// ring of its own and says how far that has come. Ported from `ams-core/src/jobs.rs`.
+namespace agent
+
+/// Finished jobs worth keeping, so that their output can still be read.
+pub const KEEP_FINISHED_JOBS: u64 = 20
+/// Jobs running at the same time, over all sessions.
+pub const MAX_RUNNING_JOBS: u64 = 32
+/// Output worth keeping per job.
+pub const JOB_OUTPUT_BYTES: u64 = 1048576
+/// A log nobody reads stops being followed after this long.
+pub const FOLLOW_IDLE_MS: u64 = 600000
+/// The longest one call waits for a job: below the 120 s after which most clients give up.
+pub const MAX_JOB_WAIT_MS: u64 = 110000
+
+/// Lines of a command's input that its terminal shows.
+priv const SHOWN_INPUT_LINES: u64 = 40
+
+pub enum JobKind { Command, FollowLog, Sync }
+
+pub enum JobStatus {
+    Running,
+    /// Ended by itself; a command's result is in its exit code.
+    Finished,
+    /// Could not run, or lost its connection.
+    Failed,
+    Stopped,
+}
+
+pub struct Job {
+    pub id: str,
+    pub session_id: str,
+    pub kind: JobKind,
+    pub title: str,
+    pub status: JobStatus,
+    pub exit_code: Option<i32>,
+    pub error: Option<str>,
+    /// Somebody asked it to end.
+    pub stopping: bool,
+    priv started_ms: u64,
+    priv ended_ms: u64,
+    priv read_ms: u64,
+}
+
+pub fn Job.new(id: str, session_id: str, kind: JobKind, title: str, now_ms: u64) -> Job {
+    Job {
+        id: id.clone(),
+        session_id: session_id.clone(),
+        kind: kind.clone(),
+        title: title.clone(),
+        status: .Running,
+        exit_code: .None,
+        error: .None,
+        stopping: false,
+        started_ms: now_ms,
+        ended_ms: 0,
+        read_ms: now_ms,
+    }
+}
+
+pub fn Job.is_running(job: Job) -> bool { job.status is .Running }
+
+/// Notes that somebody read its output, which keeps a followed log alive.
+pub fn Job.touch(mut job: Job, now_ms: u64) { job.read_ms = std.num.max(job.read_ms, now_ms) }
+
+/// Whether it follows a log nobody has read for [[FOLLOW_IDLE_MS]], and so should be stopped.
+pub fn Job.is_forgotten(job: Job, now_ms: u64) -> bool {
+    job.kind is .FollowLog && job.status is .Running && now_ms >= job.read_ms + FOLLOW_IDLE_MS
+}
+
+/// How long it has run, or ran.
+pub fn Job.elapsed_ms(job: Job, now_ms: u64) -> u64 {
+    let end = if job.status is .Running { now_ms } else { job.ended_ms }
+    if end > job.started_ms { end - job.started_ms } else { 0 }
+}
+
+/// The work ended, with `error` when it could not be done. One that was asked to stop is
+/// `Stopped` however it ended; one that had already ended stays as it was.
+pub fn Job.finish(mut job: Job, exit_code: Option<i32>, error: Option<str>, now_ms: u64) {
+    if !(job.status is .Running) {
+        return
+    }
+    job.ended_ms = now_ms
+    if job.stopping {
+        job.status = .Stopped
+    } else if error.is_some() {
+        job.status = .Failed
+        job.error = error.clone()
+    } else {
+        job.status = .Finished
+        job.exit_code = exit_code
+    }
+}
+
+/// How it stands in a few words: `running as job-1`, `exit 2`, `done`, `failed`, `stopped`.
+pub fn Job.state_text(job: Job) -> str {
+    match job.status {
+        .Running => "running as ${job.id}",
+        .Stopped => "stopped",
+        .Failed => "failed",
+        .Finished => match job.exit_code {
+            .Some(code) => if code == 0 { "done" } else { "exit $code" },
+            .None => "done",
+        },
+    }
+}
+
+/// The oldest finished job, when there are as many as are kept and one more is about to start.
+pub fn oldest_finished_job(jobs: [Job]) -> Option<u64> {
+    let first: Option<u64> = .None
+    let count: u64 = 0
+    for i in 0..jobs.len() {
+        if !(jobs[i].status is .Running) {
+            count += 1
+            if first.is_none() { first = .Some(i) }
+        }
+    }
+    if count >= KEEP_FINISHED_JOBS { first } else { .None }
+}
+
+/// Why no other job may start now.
+pub fn jobs_refusal(jobs: [Job]) -> Option<str> {
+    let running: u64 = 0
+    for job in jobs {
+        if job.status is .Running { running += 1 }
+    }
+    if running >= MAX_RUNNING_JOBS { .Some("$MAX_RUNNING_JOBS jobs are already running; stop one with stop_job first") } else { .None }
+}
+
+priv fn job_kind_name(kind: JobKind) -> str {
+    match kind { .Command => "command", .FollowLog => "follow_log", .Sync => "sync" }
+}
+
+priv fn job_status_name(status: JobStatus) -> str {
+    match status { .Running => "running", .Finished => "finished", .Failed => "failed", .Stopped => "stopped" }
+}
+
+/// A job as `list_jobs` and `stop_job` tell it. `output_seq` is how much it has printed.
+pub fn job_json(job: Job, output_seq: u64, now_ms: u64) -> str {
+    let out: str = "{\"job_id\":${quote(job.id)},\"session_id\":${quote(job.session_id)},\"kind\":\"${job_kind_name(job.kind)}\",\"title\":${quote(job.title)},\"status\":\"${job_status_name(job.status)}\""
+    if job.exit_code is .Some(code) { out.push(",\"exit_code\":$code") }
+    if job.error is .Some(why) { out.push(",\"error\":${quote(why)}") }
+    out.push(",\"elapsed_ms\":${Job.elapsed_ms(job, now_ms)},\"output_seq\":$output_seq}")
+    out
+}
+
+/// Whether there is more to come from a job after `output` was read from it.
+pub fn job_has_more(job: Job, output: Output) -> bool { job.status is .Running || output.truncated }
+
+/// What an agent is told of a job with a piece of its output. `whole` leaves the id out: for a job
+/// that ended and was read to its end, that nobody needs to name again.
+pub fn job_output_json(job: Job, output: Output, whole: bool, now_ms: u64) -> str {
+    let out: str = "{"
+    if !whole { out.push("\"job_id\":${quote(job.id)},") }
+    let code: str = if job.exit_code is .Some(number) { "$number" } else { "null" }
+    out.push("\"session_id\":${quote(job.session_id)},\"status\":\"${job_status_name(job.status)}\",\"exit_code\":$code,\"elapsed_ms\":${Job.elapsed_ms(job, now_ms)}")
+    out.push(",\"output\":${quote(output.text)},\"next_seq\":${output.next_seq},\"truncated\":${output.truncated}")
+    if job.error is .Some(why) { out.push(",\"error\":${quote(why)}") }
+    if output.dropped { out.push(",\"dropped\":true") }
+    if job.status is .Running {
+        out.push(",\"note\":\"Still running. Call read_job with this job_id and since_seq = next_seq, or stop_job to end it.\"")
+    } else if output.truncated {
+        out.push(",\"note\":\"More output is kept. Call read_job with this job_id and since_seq = next_seq.\"")
+    }
+    out.push("}")
+    out
+}
+
+/// What a terminal shows of the jobs of a session, for the user to watch. Parallel jobs share it:
+/// each says its name when it writes after another. The functions return the bytes to show.
+pub struct JobView {
+    /// Who wrote last, and whether it ended its line.
+    priv writer: str,
+    priv ended: bool,
+}
+
+pub fn JobView.new() -> JobView { JobView { writer: "", ended: true } }
+
+priv fn view_begin(mut view_: JobView, mut out: std.bytes.Bytes, writer: str) {
+    if !view_.ended { out.push_str("\r\n") }
+    out.push_str("\u{1b}[0m")
+    view_.writer = writer.clone()
+    view_.ended = true
+}
+
+/// Text without a terminal behind it: a new line has to go back to the first column too.
+priv fn view_text(mut out: std.bytes.Bytes, text: [u8]) {
+    let from: u64 = 0
+    for i in 0..text.len() {
+        if text[i] == '\n' && (i == 0 || text[i - 1] != '\r') {
+            out.push_bytes(text[from..i])
+            out.push_str("\r")
+            from = i
+        }
+    }
+    out.push_bytes(text[from..text.len()])
+}
+
+/// The command `line` of the job `writer`, before its output. `clock` is the time to show.
+pub fn JobView.command(mut view_: JobView, writer: str, line: str, input: Option<str>, clock: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    view_begin(mut view_, mut out, writer)
+    out.push_str("\u{1b}[2m$clock\u{1b}[0m \u{1b}[1;36m\u{276f}\u{1b}[0m \u{1b}[1m")
+    let words: Vec<u8> = std.bytes.of_str(line.trim_end())
+    view_text(mut out, words.view_of())
+    out.push_str("\u{1b}[0m\r\n")
+    if input is .Some(text) {
+        let shown: u64 = 0
+        let rest: u64 = 0
+        let lines = text.replace("\r\n", "\n").split("\n")
+        let count = if text.ends_with("\n") || text.is_empty() { lines.len() - 1 } else { lines.len() }
+        for i in 0..count {
+            if shown == SHOWN_INPUT_LINES {
+                rest = count - i
+                break
+            }
+            out.push_str("\u{1b}[2m  \u{2502} ${lines[i]}\u{1b}[0m\r\n")
+            shown += 1
+        }
+        if rest > 0 { out.push_str("\u{1b}[2m  \u{2502} \u{2026} $rest more lines\u{1b}[0m\r\n") }
+    }
+    out
+}
+
+/// Output of the job `writer`, called `title`.
+pub fn JobView.output(mut view_: JobView, writer: str, title: str, bytes: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    if bytes.len() == 0 { return out }
+    if view_.writer != writer {
+        view_begin(mut view_, mut out, writer)
+        out.push_str("\u{1b}[2m\u{2500}\u{2500} $title\u{1b}[0m\r\n")
+    }
+    view_text(mut out, bytes)
+    view_.ended = bytes[bytes.len() - 1] == '\n'
+    out
+}
+
+/// How `job` ended.
+pub fn JobView.end(mut view_: JobView, job: Job, now_ms: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let other = view_.writer != job.id
+    view_begin(mut view_, mut out, job.id)
+    let failed = job.status is .Failed || (job.exit_code ?? 0i32) != 0
+    let color = if job.status is .Stopped { "33" } else if failed { "31" } else { "32" }
+    let what: str = match job.status { .Failed => (job.error ?? "failed").clone(), _ => Job.state_text(job) }
+    let tenths = (Job.elapsed_ms(job, now_ms) + 50) / 100
+    out.push_str("\u{1b}[${color}m\u{2514} $what \u{b7} ${tenths / 10}.${tenths % 10} s")
+    if other { out.push_str(" \u{b7} ${job.title}") }
+    out.push_str("\u{1b}[0m\r\n")
+    out
+}
+
+/// An action that is not a command, such as an uploaded file.
+pub fn JobView.note(mut view_: JobView, text: str, clock: str) -> std.bytes.Bytes {
+    JobView.command(mut view_, "", "\u{1b}[0m\u{1b}[36m$text", .None, clock)
+}
+
+/// `text` as one POSIX shell word.
+pub fn sh_quote(text: str) -> str { "'${text.replace("'", "'\\''")}'" }
+
+/// A path as one POSIX shell word, with a leading `~` still meaning the home folder.
+pub fn sh_quote_path(path: str) -> str {
+    if path == "~" { return "\"$$HOME\"" }
+    if path.starts_with("~/") { return "\"$$HOME\"/${sh_quote(path[2..path.len()])}" }
+    sh_quote(path)
+}
+
+/// `command` run in `cwd` by a POSIX shell.
+pub fn posix_command(command: str, cwd: Option<str>) -> str {
+    match cwd {
+        .Some(dir) => "cd -- ${sh_quote_path(dir)} || exit 1\n$command",
+        .None => command.clone(),
+    }
+}
+
+/// The command that follows `path` from its last `lines` lines, through rotations, with only the
+/// lines that match the extended regular expression `filter`.
+pub fn follow_command(path: str, lines: u64, filter: Option<str>) -> str {
+    let out: str = "tail -n ${std.num.min(lines, 5000)} -F -- ${sh_quote_path(path)}"
+    if filter is .Some(pattern) && !pattern.is_empty() {
+        out.push(" | grep --line-buffered -E -e ${sh_quote(pattern)}")
+    }
+    out
+}

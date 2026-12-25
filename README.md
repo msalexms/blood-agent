@@ -18,6 +18,8 @@ Requires Blood 0.0.19. Blood is pre-alpha, so expect this library to change with
 - A non-blocking server your own loop polls; your app keeps the terminals.
 - Three modes: Full Access, Read Only and Paused.
 - `Exec` runs a command and returns its output and exit code; `Wait` waits for a text or for silence.
+- `Job` and `JobView`: commands, followed logs and other work that outlives a call, read in pieces,
+  and the terminal where the user watches them.
 - Browser requests and foreign `Host` headers are refused.
 - A client side for command-line tools and MCP servers: `parse_runtime` and `call`.
 - The whole API also as a pure function, `handle`.
@@ -28,7 +30,7 @@ In your `package.blood`:
 
 ```blood
 deps: [
-    Dep { name: "agent", source: .Git { url: "https://github.com/msalexms/blood-agent", tag: "v0.6.0" }, caps: [.Clock, .Net] }
+    Dep { name: "agent", source: .Git { url: "https://github.com/msalexms/blood-agent", tag: "v0.7.0" }, caps: [.Clock, .Net] }
 ]
 ```
 
@@ -99,6 +101,30 @@ an SSH stream can hide the wrapper line with `termstream.EchoFilter` and the sam
 Answer an unknown terminal with `agent.session_not_found(id)`, and failures with
 `agent.open_failed(reason)`, `agent.exec_failed(reason)` or `agent.error_response(500, message)`.
 
+### Jobs
+
+A `Job` is the state of work that runs apart from the terminals; your app runs it and keeps its
+output, for example in the `OutputRing` of
+[blood-termstream](https://github.com/msalexms/blood-termstream).
+
+```blood
+if agent.jobs_refusal(jobs.view_of()) is .Some(why) { return refuse(why) }
+let job = agent.Job.new("job-1", session, .Command, "make", now_ms)
+show(view_.command(job.id, "make", .None, "10:00:00"))
+// As it prints:
+show(view_.output(job.id, job.title, fresh.view_of()))
+// When it ends:
+job.finish(.Some(0), .None, now_ms)
+show(view_.end(job, now_ms))
+// What the agent gets, now or whenever it asks:
+let told = agent.job_output_json(job, piece, !agent.job_has_more(job, piece), now_ms)
+```
+
+`JobView` turns the work of several jobs into bytes for one terminal, and says whose each piece is.
+Call `touch` when somebody reads a job: a followed log nobody has read for ten minutes
+`is_forgotten`. `sh_quote`, `sh_quote_path`, `posix_command` and `follow_command` write lines for a
+POSIX shell.
+
 ### Without the server helper
 
 `agent.handle(bytes, config, mode)` is the whole API as a pure function: it says to read more, send
@@ -148,6 +174,9 @@ a reply, or perform an action. `agent.encode_response` turns the reply into byte
 | `Pending`, `Action` | what a request asks your app to do |
 | `health_response`, `sessions_response`, `screen_response`, `output_response` and the rest | the replies |
 | `Exec.new`, `input`, `feed`, `finish`; `Wait.new`, `seq`, `feed`, `finish` | commands and waits over several turns |
+| `Job.new`, `finish`, `touch`, `is_forgotten`; `job_json`, `job_output_json` | work that outlives a call |
+| `JobView.new`, `command`, `output`, `end`, `note` | the terminal that shows it |
+| `sh_quote`, `sh_quote_path`, `posix_command`, `follow_command` | lines for a POSIX shell |
 | `handle`, `encode_response`, `wants_continue` | the API without sockets |
 | `parse_runtime`, `call`, `runtime_json` | finding and calling a server |
 | `strip_ansi`, `encode_keys` | terminal output as plain text, and named keys as bytes |

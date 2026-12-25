@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.7.0
+
+- `Job` and `JobView`: work that outlives a call, such as commands in their own channel and followed
+  logs, what agents are told of it and the terminal that shows it.
+- `sh_quote`, `sh_quote_path`, `posix_command` and `follow_command`.
+
 ## 0.6.0
 
 - Bodies in chunks, which RFC 9112 says a recipient must read, in requests and in what `call` gets.

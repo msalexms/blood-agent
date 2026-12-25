@@ -1,0 +1,95 @@
+namespace agent
+
+priv fn some_output(text: str, truncated: bool) -> Output {
+    Output { from_seq: 0, next_seq: text.len(), dropped: false, truncated, text: text.clone(), raw_len: text.len() }
+}
+
+priv fn parses(text: str) -> bool { try { std.json.Value.parse(text)?.is_object() } catch { _ => false } }
+
+test "a job ends once, and one asked to stop is stopped however it ended" {
+    let job = Job.new("job-1", "t1", .Command, "make", 1000)
+    assert Job.is_running(job)
+    assert Job.elapsed_ms(job, 1500) == 500u64
+    Job.finish(mut job, .Some(2), .None, 3000)
+    assert Job.state_text(job) == "exit 2"
+    assert Job.elapsed_ms(job, 99999) == 2000u64
+    Job.finish(mut job, .None, .Some("late"), 4000)
+    assert Job.state_text(job) == "exit 2"
+    let other = Job.new("job-2", "t1", .Command, "loop", 0)
+    other.stopping = true
+    Job.finish(mut other, .None, .Some("killed"), 10)
+    assert Job.state_text(other) == "stopped"
+}
+
+test "a log nobody reads is forgotten, a command is not" {
+    let log = Job.new("job-1", "t1", .FollowLog, "log", 0)
+    assert !Job.is_forgotten(log, 599999)
+    assert Job.is_forgotten(log, 600000)
+    Job.touch(mut log, 500000)
+    assert !Job.is_forgotten(log, 600000)
+    let command = Job.new("job-2", "t1", .Command, "x", 0)
+    assert !Job.is_forgotten(command, 9000000)
+}
+
+test "only so many jobs run, and only so many finished ones are kept" {
+    let jobs: Vec<Job> = []
+    for i in 0u64..32 { jobs.push(Job.new("job-$i", "t1", .Command, "x", 0)) }
+    assert jobs_refusal(jobs.view_of()).is_some()
+    assert oldest_finished_job(jobs.view_of()).is_none()
+    for i in 3u64..23 { Job.finish(mut jobs[i], .Some(0), .None, 1) }
+    assert jobs_refusal(jobs.view_of()).is_none()
+    assert (oldest_finished_job(jobs.view_of()) ?? 99u64) == 3u64
+}
+
+test "what an agent is told" {
+    let job = Job.new("job-1", "t1", .Command, "say \"hi\"", 0)
+    let running: str = job_output_json(job, some_output("a\n", false), false, 5)
+    assert parses(running)
+    assert running.contains("\"job_id\":\"job-1\"") && running.contains("\"exit_code\":null") && running.contains("Still running")
+    assert job_has_more(job, some_output("", false))
+    Job.finish(mut job, .Some(0), .None, 7)
+    let whole: str = job_output_json(job, some_output("a\n", false), true, 9)
+    assert parses(whole)
+    assert !whole.contains("job_id") && !whole.contains("note") && whole.contains("\"exit_code\":0")
+    assert job_output_json(job, some_output("a", true), false, 9).contains("More output is kept")
+    let line: str = job_json(job, 2, 9)
+    assert parses(line)
+    assert line.contains("\"kind\":\"command\"") && line.contains("\"status\":\"finished\"") && line.contains("\"output_seq\":2")
+}
+
+test "the terminal of the jobs tells parallel ones apart" {
+    let watch = JobView.new()
+    let a = Job.new("a", "s1", .Command, "make", 0)
+    let b = Job.new("b", "s1", .Command, "df", 0)
+    let all = std.bytes.Bytes.new()
+    all.push_bytes(JobView.command(mut watch, "a", "make", .None, "10:00:00").view_of())
+    all.push_bytes(JobView.output(mut watch, "a", "make", b"one\ntwo").view_of())
+    all.push_bytes(JobView.command(mut watch, "b", "df -h", .Some("input"), "10:00:01").view_of())
+    all.push_bytes(JobView.output(mut watch, "b", "df", b"disk\n").view_of())
+    all.push_bytes(JobView.output(mut watch, "a", "make", b"three\n").view_of())
+    Job.finish(mut b, .Some(0), .None, 1200)
+    Job.finish(mut a, .Some(2), .None, 1300)
+    all.push_bytes(JobView.end(mut watch, b, 5000).view_of())
+    all.push_bytes(JobView.end(mut watch, a, 5000).view_of())
+    let text: str = std.text.from_utf8_lossy(all.view_of())
+    assert text.contains("one\r\ntwo\r\n")
+    assert !text.contains("\r\r")
+    let shown: str = strip_ansi(all.view_of())
+    assert shown.replace("\r", "") == "10:00:00 \u{276f} make\none\ntwo\n10:00:01 \u{276f} df -h\n  \u{2502} input\ndisk\n\u{2500}\u{2500} make\nthree\n\u{2514} done \u{b7} 1.2 s \u{b7} df\n\u{2514} exit 2 \u{b7} 1.3 s \u{b7} make\n"
+}
+
+test "a long input is cut" {
+    let watch = JobView.new()
+    let input: str = ""
+    for i in 0u64..43 { input.push("l$i\n") }
+    let text: str = strip_ansi(JobView.command(mut watch, "a", "bash -s", .Some(input), "").view_of())
+    assert text.contains("l39") && !text.contains("l40") && text.contains("3 more lines")
+}
+
+test "shell words keep their text" {
+    assert sh_quote("it's $$HOME") == "'it'\\''s $$HOME'"
+    assert sh_quote_path("~/a b") == "\"$$HOME\"/'a b'"
+    assert sh_quote_path("~") == "\"$$HOME\""
+    assert posix_command("ls", .Some("/srv")) == "cd -- '/srv' || exit 1\nls"
+    assert follow_command("/var/log/a", 9000, .Some("err|warn")) == "tail -n 5000 -F -- '/var/log/a' | grep --line-buffered -E -e 'err|warn'"
+}
