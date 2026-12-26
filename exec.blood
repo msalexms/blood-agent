@@ -56,15 +56,20 @@ pub fn wrap_command(shell: Shell, command: str, token: str) -> str {
         n -= 1
     }
     let cmd: str = command[0..n].clone()
+    // What ends in `&`, in a comment or in the text of `<<` needs its line for itself.
+    let alone = cmd.contains("#") || cmd.contains("\n") || cmd.contains("<<") || cmd.trim_end().ends_with("&")
     match shell {
         .PowerShell | .Pwsh => {
             let begin = "Write-Output ('__AMS_S_' + '${token}__'); $$global:LASTEXITCODE = 0; $$__ams_ec = 0; try { "
             let check = "; if ($$null -ne $$LASTEXITCODE -and $$LASTEXITCODE -ne 0) { $$__ams_ec = [int]$$LASTEXITCODE } elseif (-not $$?) { $$__ams_ec = 1 } } catch { Write-Error $$_; $$__ams_ec = 1 }"
+            if alone { cmd.push("\r\n") }
             "$begin$cmd$check; Write-Output ('__AMS_E_' + '${token}__:' + $$__ams_ec)\r\n"
         },
         .Cmd => "echo __AMS_^S_${token}__ & ($cmd) & call echo __AMS_^E_${token}__:%^errorlevel%\r\n",
         // The leading space keeps the line out of history where `HISTCONTROL` says so.
-        .Wsl { .. } | .Bash | .PosixSsh => " printf '\\n__AMS_S_%s__\\n' '$token'; $cmd; printf '\\n__AMS_E_%s__:%d\\n' '$token' $$?\n",
+        .Wsl { .. } | .Bash | .PosixSsh => if alone {
+            " printf '\\n__AMS_S_%s__\\n' '$token'; { $cmd\n}; printf '\\n__AMS_E_%s__:%d\\n' '$token' $$?\n"
+        } else { " printf '\\n__AMS_S_%s__\\n' '$token'; $cmd; printf '\\n__AMS_E_%s__:%d\\n' '$token' $$?\n" },
     }
 }
 
@@ -344,7 +349,8 @@ pub struct Wait {
 pub fn Wait.new(spec: WaitSpec, seq: u64, now_ms: u64) -> Wait {
     let from = if spec.since_seq is .Some(since) { std.num.min(since, seq) } else { seq }
     Wait {
-        pattern: spec.pattern.clone(),
+        // An empty one is none, or being idle would never end the wait.
+        pattern: if spec.pattern is .Some(p) && !p.is_empty() { .Some(p.clone()) } else { .None },
         idle_ms: spec.idle_ms,
         timeout_ms: std.num.max(spec.timeout_ms, 100),
         started_ms: now_ms,

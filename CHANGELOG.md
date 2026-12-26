@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.7.2
+
+- Fixed: a command that ends in a comment, in `&` or in the text of `<<` was never seen to end.
+- `encode_keys` knows `Alt`, `Shift` and `Ctrl` with any key, and together: `Alt+Enter`, `Alt+Left`, `Ctrl+Shift+Up`, `Ctrl+F1`.
+- Waiting for an empty pattern ends when the terminal is idle, as without a pattern.
+- `call` ends at its time also when the server never stops sending, and keeps 64 MB of an answer at most. It notices an answer sooner.
+
 ## 0.7.0
 
 - `Job` and `JobView`: work that outlives a call, such as commands in their own channel and followed

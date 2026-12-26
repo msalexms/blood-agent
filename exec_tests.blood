@@ -142,3 +142,15 @@ test "results have the wire shape" {
     assert wait_response(WaitResult { matched: true, timed_out: false, text: "t", next_seq: 2 }).body == "{\"matched\":true,\"timed_out\":false,\"text\":\"t\",\"next_seq\":2}"
     assert closed_response("a").body == "{\"closed\":true,\"session_id\":\"a\"}"
 }
+
+test "a command that ends in a comment or in the background has its line for itself" {
+    for cmd in ["ls # x", "sleep 9 &", "cat <<E\nhi\nE"] {
+        assert wrap_command(.Bash, cmd, TOKEN) == " printf '\\n__AMS_S_%s__\\n' 'abc123'; { $cmd\n}; printf '\\n__AMS_E_%s__:%d\\n' 'abc123' $$?\n"
+        assert wrap_command(.Pwsh, cmd, TOKEN).contains("$cmd\r\n; if (")
+    }
+}
+
+test "waiting for an empty pattern ends when idle" {
+    let wait = Wait.new(WaitSpec { pattern: .Some(""), idle_ms: .Some(100), timeout_ms: 5000, since_seq: .None }, 0, 0)
+    assert wait.pattern.is_none()
+}

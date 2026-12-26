@@ -30,7 +30,7 @@ In your `package.blood`:
 
 ```blood
 deps: [
-    Dep { name: "agent", source: .Git { url: "https://github.com/msalexms/blood-agent", tag: "v0.7.0" }, caps: [.Clock, .Net] }
+    Dep { name: "agent", source: .Git { url: "https://github.com/msalexms/blood-agent", tag: "v0.7.2" }, caps: [.Clock, .Net] }
 ]
 ```
 
