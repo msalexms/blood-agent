@@ -2,7 +2,7 @@
 
 # blood-agent
 
-[![CI](https://github.com/msalexms/blood-agent/actions/workflows/test.yml/badge.svg?branch=main)](https://github.com/msalexms/blood-agent/actions/workflows/test.yml) [![Release](https://img.shields.io/github/v/release/msalexms/blood-agent?color=d3202f)](https://github.com/msalexms/blood-agent/releases) ![Blood 0.0.19](https://img.shields.io/badge/Blood-0.0.19-d3202f) ![Platforms: Linux, Windows](https://img.shields.io/badge/platform-Linux%20%7C%20Windows-grey) [![Licence: MIT](https://img.shields.io/badge/licence-MIT-grey)](LICENSE)
+[![CI](https://github.com/msalexms/blood-agent/actions/workflows/test.yml/badge.svg?branch=main)](https://github.com/msalexms/blood-agent/actions/workflows/test.yml) [![Release](https://img.shields.io/github/v/release/msalexms/blood-agent?color=d3202f)](https://github.com/msalexms/blood-agent/releases) ![Blood 0.0.23](https://img.shields.io/badge/Blood-0.0.23-d3202f) ![Platforms: Linux, Windows](https://img.shields.io/badge/platform-Linux%20%7C%20Windows-grey) [![Licence: MIT](https://img.shields.io/badge/licence-MIT-grey)](LICENSE)
 
 **A local agent API for terminal apps written in Blood.**
 
@@ -11,7 +11,7 @@ commands and wait for output, over HTTP on `127.0.0.1` with a bearer token and p
 speaks the wire format of [ams-term](https://github.com/msalexms/ams-term)'s agent API, so the same
 clients work for those routes.
 
-Requires Blood 0.0.19. Blood is pre-alpha, so expect this library to change with it.
+Requires Blood 0.0.23. With Blood 0.0.19, use [`v0.7.0`](https://github.com/msalexms/blood-agent/tree/v0.7.0). Blood is pre-alpha, so expect this library to change with it.
 
 ## Features
 
@@ -30,7 +30,7 @@ In your `package.blood`:
 
 ```blood
 deps: [
-    Dep { name: "agent", source: .Git { url: "https://github.com/msalexms/blood-agent", tag: "v0.7.0" }, caps: [.Clock, .Net] }
+    Dep { name: "agent", source: .Git { url: "https://github.com/msalexms/blood-agent", tag: "v0.7.1" }, caps: [.Clock, .Net] }
 ]
 ```
 
