@@ -21,6 +21,9 @@ pub fn parse_runtime(text: str) -> Option<Runtime> {
     .Some(Runtime { port: bound, token: token ?? "" })
 }
 
+/// More than this is not kept of an answer.
+priv const MAX_ANSWER: u64 = 67108864
+
 /// Sends `method path` (with `body`, JSON or empty) to the server of `runtime` on 127.0.0.1 and
 /// returns its answer. Fails when there is no server, the answer takes longer than `timeout_ms`
 /// or it is not HTTP.
@@ -46,7 +49,15 @@ pub fn call(runtime: Runtime, method: str, path: str, body: str, timeout_ms: u64
     std.sys.Net.set_nonblocking(fd, true)?
     let deadline = std.sys.Clock.now() + std.num.min(timeout_ms, 3600000) * 1000000
     let data = std.bytes.Bytes.new()
+    let naps: u64 = 0
     loop {
+        // Also for one that never stops sending.
+        if std.sys.Clock.now() >= deadline {
+            fail std.sys.IoError { kind: .TimedOut, path: "" }
+        }
+        if data.len() > MAX_ANSWER {
+            fail std.sys.IoError { kind: .Invalid, path: "" }
+        }
         let open: Option<bool> = try { .Some(std.sys.Net.recv(fd, mut data)? > 0) } catch {
             std.sys.IoError { kind, path: at } => {
                 if !(kind is .WouldBlock) {
@@ -59,10 +70,9 @@ pub fn call(runtime: Runtime, method: str, path: str, body: str, timeout_ms: u64
             if !more { break }
             continue
         }
-        if std.sys.Clock.now() >= deadline {
-            fail std.sys.IoError { kind: .TimedOut, path: "" }
-        }
-        std.sys.Clock.sleep(std.time.millis(5))
+        // Most answers come at once.
+        std.sys.Clock.sleep(std.time.millis(if naps < 20 { 1 } else { 5 }))
+        naps += 1
     }
     let .Some(response) = parse_response(data.view_of()) else {
         fail std.sys.IoError { kind: .Invalid, path: "" }

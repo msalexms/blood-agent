@@ -222,45 +222,68 @@ priv fn named_key(name: str) -> Option<str> {
     .None
 }
 
-/// The terminal input for named keys such as `Enter`, `Up`, `Ctrl+C` or `Alt+x`. A name it does
-/// not know is sent as it is.
+/// The terminal input for named keys such as `Enter`, `Up`, `Ctrl+C`, `Alt+x` or `Ctrl+Shift+Left`.
+/// A name it does not know is sent as it is.
 pub fn encode_keys(keys: [str]) -> str {
     let out: str = ""
-    for i in 0..keys.len() {
-        let key: str = keys[i].clone()
+    for key in keys {
         let trimmed: str = key.trim().clone()
         let lower = lowercase(trimmed)
         if named_key(lower) is .Some(sequence) {
             out.push(sequence)
-        } else if lower.starts_with("ctrl+") || lower.starts_with("c-") {
-            let at: u64 = if lower.starts_with("c-") { 2 } else { 5 }
-            let name: str = lower[at..lower.len()].clone()
-            if name == "space" {
-                out.push_byte(0)
-            } else if name.len() == 1 {
-                let b = name.byte(0)
-                if b >= 'a' && b <= 'z' {
-                    out.push_byte(b - 'a' + 1)
-                } else if b == '@' || b == '[' || b == '\\' || b == ']' || b == '^' || b == '_' {
-                    out.push_byte(b - 64)
-                } else if b == '?' {
-                    out.push_byte(127)
-                }
-            } else if named_key(name) is .Some(sequence) && sequence.starts_with("\x1b[") {
-                // xterm puts the modifier, 5 for Ctrl, after a number: `ESC [ 1 ; 5 A`.
-                let last = sequence.len() - 1
-                let number: str = if last == 2 { "1" } else { sequence[2..last].clone() }
-                out.push("\x1b[$number;5${sequence[last..last + 1]}")
-            }
-        } else if lower.starts_with("alt+") || lower.starts_with("m-") {
-            let at: u64 = if lower.starts_with("m-") { 2 } else { 4 }
-            out.push("\x1b")
-            out.push(trimmed[at..trimmed.len()])
-        } else {
-            out.push(key)
+            continue
         }
+        // As xterm adds them up: 1 for Shift, 2 for Alt, 4 for Ctrl.
+        let held: u64 = 0
+        let at: u64 = 0
+        loop {
+            let left: str = lower[at..lower.len()].clone()
+            let (bit, long): (u64, u64) = if left.starts_with("ctrl+") { (4, 5) } else if left.starts_with("c-") { (4, 2) }
+                else if left.starts_with("alt+") { (2, 4) } else if left.starts_with("m-") { (2, 2) }
+                else if left.starts_with("shift+") { (1, 6) } else { (0, 0) }
+            if bit == 0 || held & bit != 0 { break }
+            held |= bit
+            at += long
+        }
+        if held == 0 {
+            out.push(key)
+            continue
+        }
+        push_held(mut out, trimmed[at..trimmed.len()].clone(), held)
     }
     out
+}
+
+/// A key with Shift, Alt or Ctrl.
+priv fn push_held(mut out: str, name: str, held: u64) {
+    let ctrl = held & 4 != 0
+    let lower = lowercase(name)
+    if named_key(lower) is .Some(sequence) {
+        if sequence.len() > 2 {
+            // The modifiers go after a number: `ESC [ 1 ; 5 A`. F1 to F4 are `ESC O P` without them.
+            let last = sequence.len() - 1
+            let number: str = if last == 2 { "1" } else { sequence[2..last].clone() }
+            out.push("\x1b[$number;${held + 1}${sequence[last..last + 1]}")
+            return
+        }
+        if held & 2 != 0 { out.push("\x1b") }
+        if ctrl && lower == "space" { out.push_byte(0) } else if ctrl && sequence == "\x7f" { out.push_byte(8) } else { out.push(sequence) }
+        return
+    }
+    if held & 2 != 0 { out.push("\x1b") }
+    if !ctrl {
+        out.push(if held == 1 || (held & 1 != 0 && name.len() == 1) { std.text.ascii_upper_str(name) } else { name })
+        return
+    }
+    if lower.len() != 1 { return }
+    let b = lower.byte(0)
+    if b >= 'a' && b <= 'z' {
+        out.push_byte(b - 'a' + 1)
+    } else if b == '@' || b == '[' || b == '\\' || b == ']' || b == '^' || b == '_' {
+        out.push_byte(b - 64)
+    } else if b == '?' {
+        out.push_byte(127)
+    }
 }
 
 /// Where the reader is in a control sequence (ECMA-48, and what xterm does with broken ones).
